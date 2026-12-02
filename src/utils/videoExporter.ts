@@ -5,6 +5,7 @@ export interface VideoExportOptions {
   aspectRatio: AspectRatio;
   audioTrack: AudioTrack | null;
   musicVolume?: number;
+  fitMode?: 'cover' | 'contain';
   onProgress?: (percent: number, label: string) => void;
 }
 
@@ -68,7 +69,8 @@ function drawCoverImage(
   canvasH: number,
   scale = 1,
   offsetX = 0,
-  alpha = 1
+  alpha = 1,
+  fitMode: 'cover' | 'contain' = 'cover'
 ) {
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
@@ -77,7 +79,15 @@ function drawCoverImage(
 
   let drawW: number;
   let drawH: number;
-  if (imgRatio > canvasRatio) {
+  if (fitMode === 'contain') {
+    if (imgRatio > canvasRatio) {
+      drawW = canvasW * scale;
+      drawH = drawW / imgRatio;
+    } else {
+      drawH = canvasH * scale;
+      drawW = drawH * imgRatio;
+    }
+  } else if (imgRatio > canvasRatio) {
     drawH = canvasH * scale;
     drawW = drawH * imgRatio;
   } else {
@@ -216,30 +226,32 @@ export async function exportSlideshowVideo(
       ctx.fillStyle = '#181715';
       ctx.fillRect(0, 0, width, height);
 
+      const fitMode = options.fitMode ?? 'cover';
+
       if (slide.transition === 'zoom') {
         const scale = 1 + slideProgress * 0.08;
         if (prevImg && transProgress < 1) {
-          drawCoverImage(ctx, prevImg, width, height, 1.04, 0, 1 - transProgress);
+          drawCoverImage(ctx, prevImg, width, height, 1.04, 0, 1 - transProgress, fitMode);
         }
-        drawCoverImage(ctx, img, width, height, scale, 0, transProgress);
+        drawCoverImage(ctx, img, width, height, scale, 0, transProgress, fitMode);
       } else if (slide.transition === 'slide') {
         if (prevImg && transProgress < 1) {
-          drawCoverImage(ctx, prevImg, width, height, 1, -width * transProgress * 0.3, 1 - transProgress);
+          drawCoverImage(ctx, prevImg, width, height, 1, -width * transProgress * 0.3, 1 - transProgress, fitMode);
         }
         const offsetX = width * (1 - transProgress) * 0.25;
-        drawCoverImage(ctx, img, width, height, 1, offsetX, transProgress);
+        drawCoverImage(ctx, img, width, height, 1, offsetX, transProgress, fitMode);
       } else if (slide.transition === 'dissolve') {
         if (prevImg && transProgress < 1) {
-          drawCoverImage(ctx, prevImg, width, height, 1, 0, 1);
+          drawCoverImage(ctx, prevImg, width, height, 1, 0, 1, fitMode);
         }
-        drawCoverImage(ctx, img, width, height, 1, 0, transProgress);
+        drawCoverImage(ctx, img, width, height, 1, 0, transProgress, fitMode);
       } else {
         // fade
         if (prevImg && transProgress < 0.5) {
-          drawCoverImage(ctx, prevImg, width, height, 1, 0, 1 - transProgress * 2);
+          drawCoverImage(ctx, prevImg, width, height, 1, 0, 1 - transProgress * 2, fitMode);
         } else {
           const fadeIn = prevImg ? (transProgress - 0.5) * 2 : transProgress;
-          drawCoverImage(ctx, img, width, height, 1, 0, Math.min(1, fadeIn));
+          drawCoverImage(ctx, img, width, height, 1, 0, Math.min(1, fadeIn), fitMode);
         }
       }
 

@@ -100,6 +100,7 @@ export function SlideshowStudio({
   const [activeIndex, setActiveIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fitMode, setFitMode] = useState<'cover' | 'contain'>('cover');
   const [transitionTriggerKey, setTransitionTriggerKey] = useState(0);
   const [dragSlideIdx, setDragSlideIdx] = useState<number | null>(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
@@ -230,6 +231,7 @@ export function SlideshowStudio({
         aspectRatio,
         audioTrack,
         musicVolume,
+        fitMode,
         onProgress: (percent, label) => setExportProgress({ percent, label }),
       });
       const safeTitle = (projectTitle || 'sajvixo-slideshow')
@@ -273,21 +275,34 @@ export function SlideshowStudio({
     };
   };
 
-  const aspectBoxClass =
-    aspectRatio === '9:16'
-      ? 'aspect-[9/16] max-h-[460px]'
-      : aspectRatio === '1:1'
-      ? 'aspect-square max-h-[440px]'
-      : 'aspect-video w-full max-w-[780px]';
+  const getScreenFrameClass = (fullscreenMode: boolean) => {
+    if (fullscreenMode) {
+      if (aspectRatio === '9:16') {
+        return 'h-[min(74vh,calc(88vw*16/9))] aspect-[9/16]';
+      }
+      if (aspectRatio === '1:1') {
+        return 'h-[min(74vh,86vw)] aspect-square';
+      }
+      return 'w-[min(88vw,calc(74vh*16/9))] aspect-[16/9]';
+    }
 
-  const frameDecoratorClass =
+    if (aspectRatio === '9:16') {
+      return 'h-[420px] sm:h-[470px] max-w-full aspect-[9/16]';
+    }
+    if (aspectRatio === '1:1') {
+      return 'h-[340px] sm:h-[440px] max-w-full aspect-square';
+    }
+    return 'w-full max-w-[760px] aspect-[16/9]';
+  };
+
+  const frameRingClass =
     activeTemplate.frameStyle === 'matte'
-      ? 'p-4 sm:p-6 bg-[#FAF8F4] dark:bg-[#23201B]'
+      ? 'ring-4 ring-[#FAF8F4]/90 dark:ring-[#2E2A24] border border-[#D8D0C2] dark:border-[#3A352E]'
       : activeTemplate.frameStyle === 'gold-hairline'
-      ? 'p-2 sm:p-3 bg-[#181715] ring-1 ring-[#C29B57]/70'
+      ? 'ring-1 ring-[#C29B57]/80 border border-[#C29B57]/40'
       : activeTemplate.frameStyle === 'cinematic'
-      ? 'py-4 bg-black'
-      : 'bg-[#181715]';
+      ? 'border border-white/15 shadow-2xl'
+      : 'border border-[#2C2924]';
 
   const renderStage = (fullscreenMode = false) => {
     if (!activeSlide) return null;
@@ -295,15 +310,12 @@ export function SlideshowStudio({
 
     return (
       <div
-        className={`relative overflow-hidden rounded-xl border border-[#2C2924] shadow-md mx-auto flex items-center justify-center ${
+        data-testid={fullscreenMode ? 'fullscreen-screen-player' : 'studio-screen-player'}
+        data-aspect-ratio={aspectRatio}
+        data-fit-mode={fitMode}
+        className={`relative overflow-hidden rounded-lg bg-[#0A0908] shadow-xl mx-auto flex items-center justify-center transition-[width,height] duration-200 ${getScreenFrameClass(
           fullscreenMode
-            ? aspectRatio === '9:16'
-              ? 'h-[80vh] aspect-[9/16]'
-              : aspectRatio === '1:1'
-              ? 'h-[78vh] aspect-square'
-              : 'w-[90vw] max-w-[1180px] aspect-video'
-            : aspectBoxClass
-        } ${frameDecoratorClass}`}
+        )} ${frameRingClass}`}
       >
         <AnimatePresence mode="wait">
           <motion.div
@@ -312,13 +324,21 @@ export function SlideshowStudio({
             animate={variants.animate}
             exit={variants.exit}
             transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
-            className="relative h-full w-full overflow-hidden rounded-md"
+            className="relative h-full w-full overflow-hidden"
           >
             <img
               src={activeSlide.url}
               alt={activeSlide.name}
-              className="h-full w-full object-cover"
+              className={`h-full w-full ${
+                fitMode === 'contain' ? 'object-contain' : 'object-cover'
+              }`}
             />
+            {activeTemplate.frameStyle === 'cinematic' && (
+              <>
+                <div className="pointer-events-none absolute top-0 inset-x-0 h-[4%] bg-black/85" />
+                <div className="pointer-events-none absolute bottom-0 inset-x-0 h-[4%] bg-black/85" />
+              </>
+            )}
             {activeTemplate.showCaptions && activeSlide.caption && (
               <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-5 py-4">
                 <p className="font-serif text-lg text-[#FAF8F4]">{activeSlide.caption}</p>
@@ -547,11 +567,59 @@ export function SlideshowStudio({
           {/* Left/Center: Stage + Timeline */}
           <div className="xl:col-span-8 space-y-5">
             {/* Stage Canvas */}
-            <div className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-[#F3EFE6]/70 dark:bg-[#1B1916] p-4 sm:p-6">
-              {renderStage(false)}
+            <div className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-[#F3EFE6]/70 dark:bg-[#1B1916] p-4 sm:p-5 space-y-4">
+              {/* Screen Player Top Bar: Aspect Switcher & Framing */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5" role="group" aria-label="Screen aspect ratio">
+                  {(['16:9', '9:16', '1:1'] as AspectRatio[]).map((ratio) => (
+                    <button
+                      key={`stage-ratio-${ratio}`}
+                      type="button"
+                      onClick={() => onChangeAspectRatio(ratio)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-mono tabular-nums font-medium transition-colors ${
+                        aspectRatio === ratio
+                          ? 'bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311]'
+                          : 'bg-white dark:bg-[#23201B] border border-[#E5DFD3] dark:border-[#34302A] text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8]'
+                      }`}
+                    >
+                      {ratio === '16:9' ? '16:9 Wide' : ratio === '9:16' ? '9:16 Vertical' : '1:1 Square'}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#23201B] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setFitMode('cover')}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                      fitMode === 'cover'
+                        ? 'bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311]'
+                        : 'text-[#6B655D] dark:text-[#A39B8E]'
+                    }`}
+                  >
+                    Fill
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFitMode('contain')}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                      fitMode === 'contain'
+                        ? 'bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311]'
+                        : 'text-[#6B655D] dark:text-[#A39B8E]'
+                    }`}
+                  >
+                    Fit
+                  </button>
+                </div>
+              </div>
+
+              {/* Stable Theatre Viewport */}
+              <div className="min-h-[340px] sm:min-h-[500px] rounded-xl bg-[#12110F] border border-[#2C2924] p-4 sm:p-6 flex items-center justify-center overflow-hidden">
+                {renderStage(false)}
+              </div>
 
               {/* Transport Controls */}
-              <div className="mt-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -1094,7 +1162,23 @@ export function SlideshowStudio({
             </button>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 p-1">
+              {(['16:9', '9:16', '1:1'] as AspectRatio[]).map((ratio) => (
+                <button
+                  key={`fs-ratio-${ratio}`}
+                  type="button"
+                  onClick={() => onChangeAspectRatio(ratio)}
+                  className={`px-2.5 py-1 rounded text-xs font-mono ${
+                    aspectRatio === ratio
+                      ? 'bg-[#C29B57] text-[#141311] font-medium'
+                      : 'text-[#FAF8F4]/80 hover:text-white'
+                  }`}
+                >
+                  {ratio}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={() => setIsPlaying((p) => !p)}
