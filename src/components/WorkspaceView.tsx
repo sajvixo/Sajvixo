@@ -1,0 +1,1140 @@
+import { DragEvent, KeyboardEvent, MouseEvent, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Archive,
+  ArrowDownUp,
+  CheckSquare,
+  ChevronRight,
+  Download,
+  Edit3,
+  File as FileIcon,
+  FileText,
+  Film,
+  Folder,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  Grid,
+  ImagePlus,
+  List,
+  MoreVertical,
+  Music,
+  PackageCheck,
+  Search,
+  Square,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import type {
+  ArchiveSecurityReport,
+  ExtractionProgress,
+  FolderNode,
+  MediaCategory,
+  WorkspaceFile,
+  WorkspacePreferences,
+} from '../types/workspace';
+import {
+  buildFolderTree,
+  filterAndSortFiles,
+  formatBytes,
+} from '../utils/archiveSecurity';
+import { MediaPreviewer } from './MediaPreviewer';
+
+interface WorkspaceViewProps {
+  files: WorkspaceFile[];
+  explicitFolders: string[];
+  prefs: WorkspacePreferences;
+  progress: ExtractionProgress | null;
+  packingProgress: number | null;
+  securityReport: ArchiveSecurityReport | null;
+  errorMessage: string | null;
+  statusMessage: string | null;
+  onDismissError: () => void;
+  onDismissStatus: () => void;
+  onUpdatePrefs: (patch: Partial<WorkspacePreferences>) => void;
+  onUploadZipFile: (file: File) => void;
+  onUploadTrigger: () => void;
+  onLoadSample: () => void;
+  onCreateFolder: (folderPath: string) => void;
+  onRenameFile: (fileId: string, newName: string) => void;
+  onMoveFile: (fileId: string, targetFolder: string) => void;
+  onDownloadSingle: (file: WorkspaceFile) => void;
+  onDownloadSelectedZip: (files: WorkspaceFile[]) => void;
+  onRebuildFullZip: () => void;
+  onRequestDeleteFiles: (files: WorkspaceFile[]) => void;
+  onSendImagesToSlideshow: (files: WorkspaceFile[]) => void;
+  onUseAudioInSlideshow: (file: WorkspaceFile) => void;
+}
+
+const CATEGORY_TABS: Array<{ id: MediaCategory | 'all'; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'image', label: 'Images' },
+  { id: 'video', label: 'Video' },
+  { id: 'audio', label: 'Audio' },
+  { id: 'pdf', label: 'PDF' },
+  { id: 'text', label: 'Text' },
+];
+
+export function WorkspaceView({
+  files,
+  explicitFolders,
+  prefs,
+  progress,
+  packingProgress,
+  securityReport,
+  errorMessage,
+  statusMessage,
+  onDismissError,
+  onDismissStatus,
+  onUpdatePrefs,
+  onUploadZipFile,
+  onUploadTrigger,
+  onLoadSample,
+  onCreateFolder,
+  onRenameFile,
+  onMoveFile,
+  onDownloadSingle,
+  onDownloadSelectedZip,
+  onRebuildFullZip,
+  onRequestDeleteFiles,
+  onSendImagesToSlideshow,
+  onUseAudioInSlideshow,
+}: WorkspaceViewProps) {
+  const [currentFolder, setCurrentFolder] = useState('');
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set(['']));
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<MediaCategory | 'all'>('all');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [activeFileId, setActiveFileId] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+
+  // Inline modals/popovers
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renamingFile, setRenamingFile] = useState<WorkspaceFile | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [movingFile, setMovingFile] = useState<WorkspaceFile | null>(null);
+  const [moveTargetFolder, setMoveTargetFolder] = useState('');
+  const [contextMenu, setContextMenu] = useState<{
+    file: WorkspaceFile;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const folderTree = useMemo(
+    () => buildFolderTree(files, explicitFolders),
+    [files, explicitFolders]
+  );
+
+  // Collect flat list of all folder paths for "Move to folder"
+  const allFolderPaths = useMemo(() => {
+    const paths = [''];
+    const walk = (node: FolderNode) => {
+      if (node.path) paths.push(node.path);
+      node.children.forEach(walk);
+    };
+    walk(folderTree);
+    return paths;
+  }, [folderTree]);
+
+  const visibleFiles = useMemo(
+    () =>
+      filterAndSortFiles(files, {
+        currentFolder,
+        includeSubfolders: prefs.includeSubfolders || searchQuery.trim().length > 0,
+        searchQuery,
+        categoryFilter,
+        sortBy: prefs.sortBy,
+        sortDir: prefs.sortDir,
+      }),
+    [files, currentFolder, prefs.includeSubfolders, prefs.sortBy, prefs.sortDir, searchQuery, categoryFilter]
+  );
+
+  const activeFile = useMemo(
+    () => files.find((f) => f.id === activeFileId) ?? null,
+    [files, activeFileId]
+  );
+
+  const selectedFiles = useMemo(
+    () => files.filter((f) => selectedIds.has(f.id)),
+    [files, selectedIds]
+  );
+
+  const selectedImages = useMemo(
+    () => selectedFiles.filter((f) => f.category === 'image'),
+    [selectedFiles]
+  );
+
+  // Auto-expand root folders when new files arrive
+  useEffect(() => {
+    if (folderTree.children.length > 0) {
+      setExpandedFolders((prev) => {
+        const next = new Set(prev);
+        next.add('');
+        folderTree.children.forEach((c) => next.add(c.path));
+        return next;
+      });
+    }
+  }, [folderTree]);
+
+  // Close context menu on outside click or Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  const toggleExpandFolder = (path: string) => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const toggleSelectFile = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectAllVisible = () => {
+    setSelectedIds(new Set(visibleFiles.map((f) => f.id)));
+  };
+
+  const deselectAll = () => {
+    setSelectedIds(new Set());
+  };
+
+  const openContextMenu = (e: MouseEvent, file: WorkspaceFile) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 200;
+    const menuHeight = 250;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 16);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 16);
+    setContextMenu({ file, x: Math.max(8, x), y: Math.max(8, y) });
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    const dropped = e.dataTransfer.files?.[0];
+    if (dropped) {
+      onUploadZipFile(dropped);
+    }
+  };
+
+  const handleGridKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (visibleFiles.length === 0) return;
+    const currentIndex = activeFileId
+      ? visibleFiles.findIndex((f) => f.id === activeFileId)
+      : -1;
+
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const nextIdx = Math.min(visibleFiles.length - 1, currentIndex + 1);
+      setActiveFileId(visibleFiles[nextIdx].id);
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const prevIdx = Math.max(0, currentIndex <= 0 ? 0 : currentIndex - 1);
+      setActiveFileId(visibleFiles[prevIdx].id);
+    } else if (e.key === 'Delete' && activeFile) {
+      e.preventDefault();
+      onRequestDeleteFiles([activeFile]);
+    }
+  };
+
+  const breadcrumbs = useMemo(() => {
+    if (!currentFolder) return [];
+    const parts = currentFolder.split('/').filter(Boolean);
+    return parts.map((part, idx) => ({
+      label: part,
+      path: parts.slice(0, idx + 1).join('/'),
+    }));
+  }, [currentFolder]);
+
+  const renderFolderNode = (node: FolderNode, depth = 0) => {
+    const isSelected = currentFolder === node.path;
+    const isExpanded = expandedFolders.has(node.path);
+    const hasChildren = node.children.length > 0;
+
+    return (
+      <div key={node.path || 'root'}>
+        <div
+          className={`flex items-center justify-between rounded-lg px-2 py-1.5 text-xs transition-colors ${
+            isSelected
+              ? 'bg-[#EAE3D5] dark:bg-[#2B2720] text-[#181715] dark:text-[#F4F0E8] font-medium'
+              : 'text-[#6B655D] dark:text-[#A39B8E] hover:bg-[#F3EFE6] dark:hover:bg-[#23201B] hover:text-[#181715] dark:hover:text-[#F4F0E8]'
+          }`}
+          style={{ paddingLeft: `${8 + depth * 12}px` }}
+        >
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            {hasChildren ? (
+              <button
+                type="button"
+                onClick={() => toggleExpandFolder(node.path)}
+                aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
+                className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <ChevronRight
+                  className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
+                />
+              </button>
+            ) : (
+              <span className="w-4 shrink-0" />
+            )}
+
+            <button
+              type="button"
+              onClick={() => setCurrentFolder(node.path)}
+              className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+            >
+              {isSelected ? (
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#9E7B3E] dark:text-[#C29B57]" />
+              ) : (
+                <Folder className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="truncate">{node.name}</span>
+            </button>
+          </div>
+
+          <span className="ml-2 font-mono text-[11px] tabular-nums opacity-75">
+            {node.fileCount}
+          </span>
+        </div>
+
+        {hasChildren && isExpanded && (
+          <div className="mt-0.5 space-y-0.5">
+            {node.children.map((child) => renderFolderNode(child, depth + 1))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderFileIcon = (file: WorkspaceFile) => {
+    switch (file.category) {
+      case 'video':
+        return <Film className="h-5 w-5 text-[#8C6B32] dark:text-[#C29B57]" />;
+      case 'audio':
+        return <Music className="h-5 w-5 text-[#8C6B32] dark:text-[#C29B57]" />;
+      case 'pdf':
+      case 'text':
+        return <FileText className="h-5 w-5 text-[#6B655D] dark:text-[#A39B8E]" />;
+      case 'archive':
+        return <Archive className="h-5 w-5 text-[#8C6B32] dark:text-[#C29B57]" />;
+      default:
+        return <FileIcon className="h-5 w-5 text-[#6B655D] dark:text-[#A39B8E]" />;
+    }
+  };
+
+  return (
+    <div
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragActive(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false);
+      }}
+      onDrop={handleDrop}
+      className="relative mx-auto max-w-[1440px] px-4 sm:px-6 lg:px-8 py-6 space-y-5"
+    >
+      {/* Drag-Drop Overlay */}
+      {dragActive && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#181715]/60 backdrop-blur-xs pointer-events-none">
+          <div className="rounded-2xl border-2 border-dashed border-[#C29B57] bg-[#FAF8F4] dark:bg-[#1E1C19] px-10 py-8 text-center shadow-xl">
+            <Upload className="mx-auto h-8 w-8 text-[#9E7B3E]" />
+            <p className="mt-3 font-serif text-2xl font-medium text-[#181715] dark:text-[#F4F0E8]">
+              Drop ZIP archive to extract
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Workspace Header & Primary Actions */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <h1 className="font-serif text-3xl font-medium text-[#181715] dark:text-[#F4F0E8]">
+            ZIP Workspace
+          </h1>
+          <p className="mt-1 text-xs text-[#6B655D] dark:text-[#A39B8E]">
+            Browse nested directories, preview media, rename or organize items, and rebuild archives locally.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onUploadTrigger}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            Upload ZIP
+          </button>
+
+          <button
+            type="button"
+            onClick={onLoadSample}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#1E1C19] text-xs font-medium text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] transition-colors whitespace-nowrap shrink-0"
+          >
+            Load Sample ZIP
+          </button>
+
+          {files.length > 0 && (
+            <button
+              type="button"
+              onClick={onRebuildFullZip}
+              disabled={packingProgress !== null}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#9E7B3E]/50 dark:border-[#C29B57]/50 bg-[#F3EFE6] dark:bg-[#24201A] text-xs font-medium text-[#7E602D] dark:text-[#D5B272] hover:bg-[#EAE3D5] dark:hover:bg-[#2E2921] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <PackageCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              {packingProgress !== null ? `Packing ${packingProgress}%` : 'Download Full ZIP'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Extraction Progress */}
+      {progress && progress.phase !== 'complete' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-4"
+        >
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-[#181715] dark:text-[#F4F0E8] truncate">
+              Extracting: {progress.currentFile}
+            </span>
+            <span className="font-mono tabular-nums text-[#8C6B32] dark:text-[#C29B57]">
+              {progress.percent}% ({progress.processedFiles} files)
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#EFE9DD] dark:bg-[#2A2620]">
+            <div
+              className="h-full bg-[#9E7B3E] dark:bg-[#C29B57] transition-all duration-150"
+              style={{ width: `${progress.percent}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Error / Security Warning / Success Banners */}
+      {errorMessage && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-800 dark:text-red-300"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{errorMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onDismissError}
+            className="text-xs font-medium underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {statusMessage && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-xl border border-[#D8D0C2] dark:border-[#34302A] bg-[#F3EFE6] dark:bg-[#23201A] px-4 py-2.5 text-xs text-[#181715] dark:text-[#F4F0E8]"
+        >
+          <span>{statusMessage}</span>
+          <button
+            type="button"
+            onClick={onDismissStatus}
+            className="font-medium text-[#8C6B32] dark:text-[#C29B57] hover:underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {securityReport && securityReport.warnings.length > 0 && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800/60 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+          <p className="font-semibold">Archive Security Notices</p>
+          {securityReport.warnings.map((w, idx) => (
+            <p key={idx}>• {w.message}</p>
+          ))}
+        </div>
+      )}
+
+      {/* Empty State */}
+      {files.length === 0 && !progress && (
+        <div className="rounded-2xl border-2 border-dashed border-[#D8D0C2] dark:border-[#34302A] bg-white/80 dark:bg-[#1B1916] px-6 py-16 text-center">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#F3EFE6] dark:bg-[#26221C] text-[#8C6B32] dark:text-[#C29B57]">
+            <Archive className="h-7 w-7" aria-hidden="true" />
+          </div>
+          <h2 className="mt-4 font-serif text-3xl font-medium text-[#181715] dark:text-[#F4F0E8]">
+            Drop a ZIP archive to begin
+          </h2>
+          <p className="mx-auto mt-2 max-w-md text-sm text-[#6B655D] dark:text-[#A39B8E]">
+            Unpack photography, audio, video, PDFs, and text files inside your browser. Files stay
+            private on your device. Recommended up to 500 MB per archive.
+          </p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={onUploadTrigger}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311] text-sm font-medium hover:opacity-90 transition-opacity"
+            >
+              <Upload className="h-4 w-4" />
+              Select ZIP File
+            </button>
+            <button
+              type="button"
+              onClick={onLoadSample}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#23201B] text-sm font-medium text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#2C2822] transition-colors"
+            >
+              Load Sample Creative Archive
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Active Workspace Split */}
+      {files.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Left: Folder Tree */}
+          <div className="lg:col-span-3 rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5">
+            <div className="flex items-center justify-between px-1 pb-2.5 border-b border-[#E5DFD3] dark:border-[#2C2924]">
+              <span className="text-xs font-semibold uppercase tracking-wider text-[#6B655D] dark:text-[#A39B8E]">
+                Folders
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewFolderName('');
+                  setNewFolderOpen(true);
+                }}
+                aria-label="Create new folder"
+                title="Create new folder"
+                className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-[#8C6B32] dark:text-[#C29B57] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F]"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                New
+              </button>
+            </div>
+
+            {newFolderOpen && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!newFolderName.trim()) return;
+                  const targetPath = currentFolder
+                    ? `${currentFolder}/${newFolderName.trim()}`
+                    : newFolderName.trim();
+                  onCreateFolder(targetPath);
+                  setNewFolderOpen(false);
+                }}
+                className="mt-2.5 flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  placeholder="Folder name"
+                  autoFocus
+                  className="min-w-0 flex-1 rounded-lg border border-[#D8D0C2] dark:border-[#34302A] bg-[#FAF8F4] dark:bg-[#141311] px-2.5 py-1.5 text-xs text-[#181715] dark:text-[#F4F0E8]"
+                />
+                <button
+                  type="submit"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium"
+                >
+                  Add
+                </button>
+              </form>
+            )}
+
+            <div className="mt-2.5 max-h-[440px] overflow-y-auto space-y-0.5">
+              {renderFolderNode(folderTree)}
+            </div>
+          </div>
+
+          {/* Center: Explorer + Filter Bar */}
+          <div className="lg:col-span-5 space-y-3.5">
+            {/* Search, Sort, View Controls */}
+            <div className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5 space-y-3">
+              {/* Breadcrumbs */}
+              <nav aria-label="Folder breadcrumbs" className="flex flex-wrap items-center gap-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCurrentFolder('')}
+                  className={`rounded px-1.5 py-0.5 hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] ${
+                    currentFolder === ''
+                      ? 'font-semibold text-[#181715] dark:text-[#F4F0E8]'
+                      : 'text-[#6B655D] dark:text-[#A39B8E]'
+                  }`}
+                >
+                  All Files
+                </button>
+                {breadcrumbs.map((crumb) => (
+                  <div key={crumb.path} className="flex items-center gap-1">
+                    <ChevronRight className="h-3 w-3 text-[#B8AE9E]" aria-hidden="true" />
+                    <button
+                      type="button"
+                      onClick={() => setCurrentFolder(crumb.path)}
+                      className={`rounded px-1.5 py-0.5 hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] ${
+                        currentFolder === crumb.path
+                          ? 'font-semibold text-[#181715] dark:text-[#F4F0E8]'
+                          : 'text-[#6B655D] dark:text-[#A39B8E]'
+                      }`}
+                    >
+                      {crumb.label}
+                    </button>
+                  </div>
+                ))}
+              </nav>
+
+              {/* Search & Sort Row */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#6B655D] dark:text-[#A39B8E]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search across folders..."
+                    aria-label="Search files across folders"
+                    className="w-full rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-[#FAF8F4] dark:bg-[#141311] pl-8 pr-3 py-1.5 text-xs text-[#181715] dark:text-[#F4F0E8]"
+                  />
+                </div>
+
+                <label className="sr-only" htmlFor="workspace-sort">
+                  Sort files
+                </label>
+                <select
+                  id="workspace-sort"
+                  value={prefs.sortBy}
+                  onChange={(e) =>
+                    onUpdatePrefs({
+                      sortBy: e.target.value as WorkspacePreferences['sortBy'],
+                    })
+                  }
+                  className="rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-[#FAF8F4] dark:bg-[#141311] px-2.5 py-1.5 text-xs text-[#181715] dark:text-[#F4F0E8]"
+                >
+                  <option value="name">Sort: Name</option>
+                  <option value="size">Sort: Size</option>
+                  <option value="type">Sort: Type</option>
+                  <option value="date">Sort: Date</option>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdatePrefs({ sortDir: prefs.sortDir === 'asc' ? 'desc' : 'asc' })
+                  }
+                  aria-label={`Sort direction: ${prefs.sortDir === 'asc' ? 'Ascending' : 'Descending'}`}
+                  title="Toggle sort direction"
+                  className="rounded-lg border border-[#E5DFD3] dark:border-[#34302A] p-1.5 text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8]"
+                >
+                  <ArrowDownUp className="h-3.5 w-3.5" />
+                </button>
+
+                <div className="flex items-center rounded-lg border border-[#E5DFD3] dark:border-[#34302A] p-0.5 bg-[#FAF8F4] dark:bg-[#141311]">
+                  <button
+                    type="button"
+                    onClick={() => onUpdatePrefs({ viewMode: 'grid' })}
+                    aria-label="Grid view"
+                    className={`rounded p-1 ${
+                      prefs.viewMode === 'grid'
+                        ? 'bg-white dark:bg-[#2A2620] text-[#181715] dark:text-[#F4F0E8] shadow-xs'
+                        : 'text-[#6B655D] dark:text-[#A39B8E]'
+                    }`}
+                  >
+                    <Grid className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdatePrefs({ viewMode: 'list' })}
+                    aria-label="List view"
+                    className={`rounded p-1 ${
+                      prefs.viewMode === 'list'
+                        ? 'bg-white dark:bg-[#2A2620] text-[#181715] dark:text-[#F4F0E8] shadow-xs'
+                        : 'text-[#6B655D] dark:text-[#A39B8E]'
+                    }`}
+                  >
+                    <List className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Category Filter Tabs + Selection Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  {CATEGORY_TABS.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setCategoryFilter(tab.id)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        categoryFilter === tab.id
+                          ? 'bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311]'
+                          : 'text-[#6B655D] dark:text-[#A39B8E] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={selectAllVisible}
+                    className="text-[#8C6B32] dark:text-[#C29B57] hover:underline whitespace-nowrap"
+                  >
+                    Select All
+                  </button>
+                  {selectedIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={deselectAll}
+                      className="text-[#6B655D] dark:text-[#A39B8E] hover:underline whitespace-nowrap"
+                    >
+                      Deselect ({selectedIds.size})
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Selection Action Bar */}
+              {selectedFiles.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F3EFE6] dark:bg-[#26221B] px-3 py-2 text-xs">
+                  <span className="font-medium text-[#181715] dark:text-[#F4F0E8] tabular-nums">
+                    {selectedFiles.length} selected
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selectedImages.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onSendImagesToSlideshow(selectedImages)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] font-medium hover:opacity-90"
+                      >
+                        <ImagePlus className="h-3 w-3" />
+                        Send {selectedImages.length} to Slideshow
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onDownloadSelectedZip(selectedFiles)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#D8D0C2] dark:border-[#3A352E] bg-white dark:bg-[#1E1C19] text-[#181715] dark:text-[#F4F0E8] font-medium"
+                    >
+                      <Download className="h-3 w-3" />
+                      Download ZIP
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRequestDeleteFiles(selectedFiles)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 font-medium"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* File Grid or List */}
+            <div
+              tabIndex={0}
+              onKeyDown={handleGridKeyDown}
+              aria-label="Extracted files list"
+              className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5 focus:outline-none"
+            >
+              {visibleFiles.length === 0 ? (
+                <div className="py-12 text-center">
+                  <p className="text-sm font-medium text-[#181715] dark:text-[#F4F0E8]">
+                    No files match this filter
+                  </p>
+                  <p className="mt-1 text-xs text-[#6B655D] dark:text-[#A39B8E]">
+                    Clear your search query or switch folder selection.
+                  </p>
+                </div>
+              ) : prefs.viewMode === 'grid' ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {visibleFiles.map((file) => {
+                    const isSelected = selectedIds.has(file.id);
+                    const isActive = activeFileId === file.id;
+                    return (
+                      <div
+                        key={file.id}
+                        onContextMenu={(e) => openContextMenu(e, file)}
+                        className={`group relative rounded-xl border p-2 transition-colors ${
+                          isActive
+                            ? 'border-[#9E7B3E] dark:border-[#C29B57] bg-[#F7F3EB] dark:bg-[#25211B]'
+                            : 'border-[#E5DFD3] dark:border-[#2C2924] bg-[#FAF8F4]/70 dark:bg-[#161412] hover:border-[#C8BEA9] dark:hover:border-[#423D35]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1 mb-1.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleSelectFile(file.id)}
+                            aria-label={isSelected ? `Deselect ${file.name}` : `Select ${file.name}`}
+                            className="p-0.5 text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8]"
+                          >
+                            {isSelected ? (
+                              <CheckSquare className="h-4 w-4 text-[#9E7B3E] dark:text-[#C29B57]" />
+                            ) : (
+                              <Square className="h-4 w-4" />
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={(e) => openContextMenu(e, file)}
+                            aria-label={`Actions for ${file.name}`}
+                            className="p-0.5 rounded text-[#6B655D] dark:text-[#A39B8E] hover:bg-[#EAE3D5] dark:hover:bg-[#2B2720]"
+                          >
+                            <MoreVertical className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setActiveFileId(file.id)}
+                          className="w-full text-left"
+                        >
+                          <div className="aspect-[4/3] w-full overflow-hidden rounded-lg bg-[#EFE9DD] dark:bg-[#221F1A] flex items-center justify-center">
+                            {file.category === 'image' && file.blobUrl ? (
+                              <img
+                                src={file.blobUrl}
+                                alt={file.name}
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              renderFileIcon(file)
+                            )}
+                          </div>
+                          <p className="mt-2 truncate text-xs font-medium text-[#181715] dark:text-[#F4F0E8]">
+                            {file.name}
+                          </p>
+                          <p className="mt-0.5 flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-[#6B655D] dark:text-[#A39B8E]">
+                            <span>{(file.extension || 'file').toUpperCase()}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatBytes(file.size)}</span>
+                          </p>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <ul className="divide-y divide-[#E5DFD3] dark:divide-[#2C2924]">
+                  {visibleFiles.map((file) => {
+                    const isSelected = selectedIds.has(file.id);
+                    const isActive = activeFileId === file.id;
+                    return (
+                      <li
+                        key={file.id}
+                        onContextMenu={(e) => openContextMenu(e, file)}
+                        className={`flex items-center justify-between gap-2 px-2 py-2 rounded-lg transition-colors ${
+                          isActive
+                            ? 'bg-[#F3EFE6] dark:bg-[#25211B]'
+                            : 'hover:bg-[#FAF8F4] dark:hover:bg-[#181613]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <button
+                            type="button"
+                            onClick={() => toggleSelectFile(file.id)}
+                            aria-label={isSelected ? `Deselect ${file.name}` : `Select ${file.name}`}
+                            className="text-[#6B655D] dark:text-[#A39B8E]"
+                          >
+                            {isSelected ? (
+                              <CheckSquare className="h-4 w-4 text-[#9E7B3E] dark:text-[#C29B57]" />
+                            ) : (
+                              <Square className="h-4 w-4" />
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setActiveFileId(file.id)}
+                            className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                          >
+                            <div className="h-9 w-9 shrink-0 overflow-hidden rounded-md bg-[#EFE9DD] dark:bg-[#221F1A] flex items-center justify-center">
+                              {file.category === 'image' && file.blobUrl ? (
+                                <img
+                                  src={file.blobUrl}
+                                  alt={file.name}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                renderFileIcon(file)
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="truncate text-xs font-medium text-[#181715] dark:text-[#F4F0E8]">
+                                {file.name}
+                              </p>
+                              <p className="truncate text-[11px] font-mono tabular-nums text-[#6B655D] dark:text-[#A39B8E]">
+                                {file.folderPath || 'Root'} · {formatBytes(file.size)}
+                              </p>
+                            </div>
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onDownloadSingle(file)}
+                            aria-label={`Download ${file.name}`}
+                            className="p-1.5 rounded text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8]"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => openContextMenu(e, file)}
+                            aria-label={`More actions for ${file.name}`}
+                            className="p-1.5 rounded text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8]"
+                          >
+                            <MoreVertical className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Live Media Previewer */}
+          <div className="lg:col-span-4 lg:sticky lg:top-20">
+            <MediaPreviewer
+              file={activeFile}
+              onClose={() => setActiveFileId(null)}
+              onDownload={onDownloadSingle}
+              onAddToSlideshow={(f) => onSendImagesToSlideshow([f])}
+              onUseAsAudio={onUseAudioInSlideshow}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Floating File Context Menu */}
+      {contextMenu && (
+        <div
+          role="menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          className="fixed z-50 w-48 rounded-xl border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#1E1C19] py-1.5 shadow-xl text-xs"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setActiveFileId(contextMenu.file.id);
+              setContextMenu(null);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2620]"
+          >
+            <FileText className="h-3.5 w-3.5" /> Preview
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onDownloadSingle(contextMenu.file);
+              setContextMenu(null);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2620]"
+          >
+            <Download className="h-3.5 w-3.5" /> Download
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setRenamingFile(contextMenu.file);
+              setRenameValue(contextMenu.file.name);
+              setContextMenu(null);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2620]"
+          >
+            <Edit3 className="h-3.5 w-3.5" /> Rename
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setMovingFile(contextMenu.file);
+              setMoveTargetFolder(contextMenu.file.folderPath);
+              setContextMenu(null);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2620]"
+          >
+            <FolderInput className="h-3.5 w-3.5" /> Move to Folder
+          </button>
+
+          {contextMenu.file.category === 'image' && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onSendImagesToSlideshow([contextMenu.file]);
+                setContextMenu(null);
+              }}
+              className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#8C6B32] dark:text-[#C29B57] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2620]"
+            >
+              <ImagePlus className="h-3.5 w-3.5" /> Add to Slideshow
+            </button>
+          )}
+
+          {contextMenu.file.category === 'audio' && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onUseAudioInSlideshow(contextMenu.file);
+                setContextMenu(null);
+              }}
+              className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#8C6B32] dark:text-[#C29B57] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2620]"
+            >
+              <Music className="h-3.5 w-3.5" /> Use as Slideshow Audio
+            </button>
+          )}
+
+          <div className="my-1 border-t border-[#E5DFD3] dark:border-[#2C2924]" />
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onRequestDeleteFiles([contextMenu.file]);
+              setContextMenu(null);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-left text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> Delete
+          </button>
+        </div>
+      )}
+
+      {/* Rename Modal */}
+      {renamingFile && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Rename file"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (renameValue.trim()) {
+                onRenameFile(renamingFile.id, renameValue.trim());
+                setRenamingFile(null);
+              }
+            }}
+            className="w-full max-w-sm rounded-xl border border-[#E5DFD3] dark:border-[#34302A] bg-[#FAF8F4] dark:bg-[#1E1C19] p-5 shadow-xl"
+          >
+            <h3 className="font-serif text-xl font-medium text-[#181715] dark:text-[#F4F0E8]">
+              Rename File
+            </h3>
+            <input
+              type="text"
+              value={renameValue}
+              onChange={(e) => setRenameValue(e.target.value)}
+              autoFocus
+              className="mt-3 w-full rounded-lg border border-[#D8D0C2] dark:border-[#34302A] bg-white dark:bg-[#141311] px-3 py-2 text-sm text-[#181715] dark:text-[#F4F0E8]"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenamingFile(null)}
+                className="px-3.5 py-1.5 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] text-xs font-medium text-[#181715] dark:text-[#F4F0E8]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium"
+              >
+                Save Name
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Move to Folder Modal */}
+      {movingFile && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Move file to folder"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              onMoveFile(movingFile.id, moveTargetFolder);
+              setMovingFile(null);
+            }}
+            className="w-full max-w-sm rounded-xl border border-[#E5DFD3] dark:border-[#34302A] bg-[#FAF8F4] dark:bg-[#1E1C19] p-5 shadow-xl"
+          >
+            <h3 className="font-serif text-xl font-medium text-[#181715] dark:text-[#F4F0E8]">
+              Move "{movingFile.name}"
+            </h3>
+            <label className="mt-3 block text-xs text-[#6B655D] dark:text-[#A39B8E]">
+              Destination Folder
+            </label>
+            <select
+              value={moveTargetFolder}
+              onChange={(e) => setMoveTargetFolder(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-[#D8D0C2] dark:border-[#34302A] bg-white dark:bg-[#141311] px-3 py-2 text-sm text-[#181715] dark:text-[#F4F0E8]"
+            >
+              {allFolderPaths.map((path) => (
+                <option key={path || 'root'} value={path}>
+                  {path || 'All Files (Root)'}
+                </option>
+              ))}
+            </select>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setMovingFile(null)}
+                className="px-3.5 py-1.5 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] text-xs font-medium text-[#181715] dark:text-[#F4F0E8]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium"
+              >
+                Move File
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
