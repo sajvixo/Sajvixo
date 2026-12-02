@@ -23,6 +23,8 @@ export type SlideshowTemplateId =
   | 'instagram-reel'
   | 'elegant-wedding';
 
+export type EnhancePreset = 'natural' | 'crisp' | 'warm' | 'vivid';
+
 export interface WorkspaceFile {
   id: string;
   name: string;
@@ -36,6 +38,9 @@ export interface WorkspaceFile {
   lastModified: number;
   data: Uint8Array;
   blobUrl?: string;
+  originalData?: Uint8Array;
+  originalSize?: number;
+  enhancedPreset?: EnhancePreset;
 }
 
 export interface FolderNode {
@@ -96,14 +101,18 @@ export interface WorkspacePreferences {
   defaultSlideDuration: number;
   defaultAspectRatio: AspectRatio;
   sidebarCollapsed: boolean;
+  autoEnhanceOnUpload: boolean;
 }
 
 export interface ExtractionProgress {
-  phase: 'reading' | 'validating' | 'extracting' | 'saving' | 'complete';
+  phase: 'reading' | 'validating' | 'extracting' | 'enhancing' | 'saving' | 'complete';
   percent: number;
   processedFiles: number;
   totalFiles: number;
   currentFile: string;
+  archiveIndex?: number;
+  totalArchives?: number;
+  archiveName?: string;
 }
 
 export interface RecentArchiveRecord {

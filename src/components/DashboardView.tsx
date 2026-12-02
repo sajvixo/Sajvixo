@@ -2,6 +2,7 @@ import { DragEvent, useState } from 'react';
 import {
   Archive,
   Clock,
+  Cloud,
   Film,
   FolderOpen,
   HardDrive,
@@ -24,11 +25,13 @@ interface DashboardViewProps {
   recentArchives: RecentArchiveRecord[];
   savedSlideshows: SavedSlideshowRecord[];
   storageStats: { usedBytes: number; quotaBytes: number; percent: number };
-  onUploadZipFile: (file: File) => void;
+  linkedVaultUsername: string | null;
+  onUploadZipFiles: (files: File[]) => void;
   onUploadTrigger: () => void;
   onLoadSample: () => void;
   onOpenWorkspace: () => void;
   onOpenStudio: (templateId?: SlideshowTemplateId) => void;
+  onOpenCloudVault: (tab?: 'save' | 'unlock') => void;
   onLoadSavedSlideshow: (record: SavedSlideshowRecord) => void;
   onDeleteSavedSlideshow: (record: SavedSlideshowRecord) => void;
   onClearWorkspaceRequest: () => void;
@@ -39,11 +42,13 @@ export function DashboardView({
   recentArchives,
   savedSlideshows,
   storageStats,
-  onUploadZipFile,
+  linkedVaultUsername,
+  onUploadZipFiles,
   onUploadTrigger,
   onLoadSample,
   onOpenWorkspace,
   onOpenStudio,
+  onOpenCloudVault,
   onLoadSavedSlideshow,
   onDeleteSavedSlideshow,
   onClearWorkspaceRequest,
@@ -56,9 +61,8 @@ export function DashboardView({
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragActive(false);
-    const dropped = e.dataTransfer.files?.[0];
-    if (dropped) {
-      onUploadZipFile(dropped);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      onUploadZipFiles(Array.from(e.dataTransfer.files));
     }
   };
 
@@ -85,7 +89,7 @@ export function DashboardView({
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311] text-sm font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
           >
             <Upload className="h-4 w-4" aria-hidden="true" />
-            Upload ZIP
+            Upload ZIPs
           </button>
           <button
             type="button"
@@ -102,6 +106,14 @@ export function DashboardView({
           >
             <Film className="h-4 w-4" aria-hidden="true" />
             Create Slideshow
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenCloudVault(files.length > 0 ? 'save' : 'unlock')}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[#9E7B3E]/50 dark:border-[#C29B57]/50 bg-[#F3EFE6] dark:bg-[#25211A] text-[#7E602D] dark:text-[#E2C282] text-sm font-medium hover:bg-[#EAE3D5] dark:hover:bg-[#2E2820] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Cloud className="h-4 w-4" aria-hidden="true" />
+            {linkedVaultUsername ? `Vault (@${linkedVaultUsername})` : 'Cloud Vault'}
           </button>
         </div>
       </div>
@@ -123,11 +135,11 @@ export function DashboardView({
         >
           <div>
             <h2 className="font-serif text-2xl font-medium text-[#181715] dark:text-[#F4F0E8]">
-              Drop a ZIP archive here to unpack
+              Drop one or more ZIP archives to unpack
             </h2>
             <p className="mt-1.5 text-sm text-[#6B655D] dark:text-[#A39B8E] max-w-lg">
-              Nested folders, photography, video, audio, PDFs, and text files are unpacked in a
-              local Web Worker. Recommended up to 500 MB per archive.
+              Select multiple .zip files in one take — each archive merges cleanly into its own
+              folder inside your local browser workspace.
             </p>
             <div className="mt-4 flex flex-wrap items-center gap-3">
               <button
@@ -135,7 +147,7 @@ export function DashboardView({
                 onClick={onUploadTrigger}
                 className="px-4 py-2 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity"
               >
-                Choose ZIP File
+                Choose ZIP Files
               </button>
               <button
                 type="button"

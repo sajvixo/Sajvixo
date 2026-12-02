@@ -5,8 +5,10 @@ import {
   ArrowDownUp,
   CheckSquare,
   ChevronRight,
+  Cloud,
   Download,
   Edit3,
+  Expand,
   File as FileIcon,
   FileText,
   Film,
@@ -17,16 +19,20 @@ import {
   Grid,
   ImagePlus,
   List,
+  Loader2,
   MoreVertical,
   Music,
   PackageCheck,
+  RotateCcw,
   Search,
+  Sparkles,
   Square,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type {
   ArchiveSecurityReport,
+  EnhancePreset,
   ExtractionProgress,
   FolderNode,
   MediaCategory,
@@ -38,6 +44,8 @@ import {
   filterAndSortFiles,
   formatBytes,
 } from '../utils/archiveSecurity';
+import { canEnhanceWorkspaceImage } from '../utils/imageEnhance';
+import { LightboxModal } from './LightboxModal';
 import { MediaPreviewer } from './MediaPreviewer';
 
 interface WorkspaceViewProps {
@@ -46,13 +54,14 @@ interface WorkspaceViewProps {
   prefs: WorkspacePreferences;
   progress: ExtractionProgress | null;
   packingProgress: number | null;
+  enhancingBusy: boolean;
   securityReport: ArchiveSecurityReport | null;
   errorMessage: string | null;
   statusMessage: string | null;
   onDismissError: () => void;
   onDismissStatus: () => void;
   onUpdatePrefs: (patch: Partial<WorkspacePreferences>) => void;
-  onUploadZipFile: (file: File) => void;
+  onUploadZipFiles: (files: File[]) => void;
   onUploadTrigger: () => void;
   onLoadSample: () => void;
   onCreateFolder: (folderPath: string) => void;
@@ -62,8 +71,13 @@ interface WorkspaceViewProps {
   onDownloadSelectedZip: (files: WorkspaceFile[]) => void;
   onRebuildFullZip: () => void;
   onRequestDeleteFiles: (files: WorkspaceFile[]) => void;
+  onClearWorkspaceRequest: () => void;
+  onEnhanceImages: (files: WorkspaceFile[], preset: EnhancePreset) => void;
+  onRevertImages: (files: WorkspaceFile[]) => void;
   onSendImagesToSlideshow: (files: WorkspaceFile[]) => void;
   onUseAudioInSlideshow: (file: WorkspaceFile) => void;
+  linkedVaultUsername: string | null;
+  onOpenCloudVault: (tab?: 'save' | 'unlock') => void;
 }
 
 const CATEGORY_TABS: Array<{ id: MediaCategory | 'all'; label: string }> = [
@@ -81,13 +95,14 @@ export function WorkspaceView({
   prefs,
   progress,
   packingProgress,
+  enhancingBusy,
   securityReport,
   errorMessage,
   statusMessage,
   onDismissError,
   onDismissStatus,
   onUpdatePrefs,
-  onUploadZipFile,
+  onUploadZipFiles,
   onUploadTrigger,
   onLoadSample,
   onCreateFolder,
@@ -97,8 +112,13 @@ export function WorkspaceView({
   onDownloadSelectedZip,
   onRebuildFullZip,
   onRequestDeleteFiles,
+  onClearWorkspaceRequest,
+  onEnhanceImages,
+  onRevertImages,
   onSendImagesToSlideshow,
   onUseAudioInSlideshow,
+  linkedVaultUsername,
+  onOpenCloudVault,
 }: WorkspaceViewProps) {
   const [currentFolder, setCurrentFolder] = useState('');
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set(['']));
@@ -106,6 +126,7 @@ export function WorkspaceView({
   const [categoryFilter, setCategoryFilter] = useState<MediaCategory | 'all'>('all');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
 
   // Inline modals/popovers
@@ -164,6 +185,26 @@ export function WorkspaceView({
     () => selectedFiles.filter((f) => f.category === 'image'),
     [selectedFiles]
   );
+
+  const selectedEnhanceable = useMemo(
+    () => selectedImages.filter((f) => canEnhanceWorkspaceImage(f)),
+    [selectedImages]
+  );
+
+  const selectedRevertable = useMemo(
+    () => selectedImages.filter((f) => Boolean(f.originalData)),
+    [selectedImages]
+  );
+
+  // Auto-select the first visible file so sticky preview is populated immediately
+  useEffect(() => {
+    if (visibleFiles.length === 0) return;
+    if (!activeFileId || !files.some((f) => f.id === activeFileId)) {
+      const preferred =
+        visibleFiles.find((f) => f.category === 'image') ?? visibleFiles[0];
+      setActiveFileId(preferred.id);
+    }
+  }, [files, visibleFiles, activeFileId]);
 
   // Auto-expand root folders when new files arrive
   useEffect(() => {
@@ -231,9 +272,8 @@ export function WorkspaceView({
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragActive(false);
-    const dropped = e.dataTransfer.files?.[0];
-    if (dropped) {
-      onUploadZipFile(dropped);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      onUploadZipFiles(Array.from(e.dataTransfer.files));
     }
   };
 
@@ -351,7 +391,7 @@ export function WorkspaceView({
         if (e.currentTarget === e.target) setDragActive(false);
       }}
       onDrop={handleDrop}
-      className="relative mx-auto max-w-[1440px] px-4 sm:px-6 lg:px-8 py-6 space-y-5"
+      className="relative mx-auto max-w-[1440px] px-4 sm:px-6 lg:px-8 pt-6 pb-24 md:pb-6 space-y-5"
     >
       {/* Drag-Drop Overlay */}
       {dragActive && (
@@ -359,7 +399,10 @@ export function WorkspaceView({
           <div className="rounded-2xl border-2 border-dashed border-[#C29B57] bg-[#FAF8F4] dark:bg-[#1E1C19] px-10 py-8 text-center shadow-xl">
             <Upload className="mx-auto h-8 w-8 text-[#9E7B3E]" />
             <p className="mt-3 font-serif text-2xl font-medium text-[#181715] dark:text-[#F4F0E8]">
-              Drop ZIP archive to extract
+              Drop one or more ZIP archives
+            </p>
+            <p className="mt-1 text-xs text-[#6B655D] dark:text-[#A39B8E]">
+              Each archive extracts into its own dedicated folder
             </p>
           </div>
         </div>
@@ -372,18 +415,35 @@ export function WorkspaceView({
             ZIP Workspace
           </h1>
           <p className="mt-1 text-xs text-[#6B655D] dark:text-[#A39B8E]">
-            Browse nested directories, preview media, rename or organize items, and rebuild archives locally.
+            Upload multiple archives into merged folders, preview side by side, and auto-enhance photos locally.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              onUpdatePrefs({ autoEnhanceOnUpload: !prefs.autoEnhanceOnUpload })
+            }
+            aria-pressed={prefs.autoEnhanceOnUpload}
+            title="Automatically enhance extracted photos right after unpacking"
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              prefs.autoEnhanceOnUpload
+                ? 'border-[#9E7B3E] dark:border-[#C29B57] bg-[#F3EFE6] dark:bg-[#2A241A] text-[#7E602D] dark:text-[#E2C282]'
+                : 'border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#1E1C19] text-[#6B655D] dark:text-[#A39B8E]'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            Auto-Enhance: {prefs.autoEnhanceOnUpload ? 'On' : 'Off'}
+          </button>
+
           <button
             type="button"
             onClick={onUploadTrigger}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
           >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            Upload ZIP
+            Upload ZIPs
           </button>
 
           <button
@@ -391,36 +451,61 @@ export function WorkspaceView({
             onClick={onLoadSample}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#1E1C19] text-xs font-medium text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] transition-colors whitespace-nowrap shrink-0"
           >
-            Load Sample ZIP
+            Sample ZIP
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenCloudVault(files.length > 0 ? 'save' : 'unlock')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#9E7B3E]/50 dark:border-[#C29B57]/50 bg-[#F3EFE6] dark:bg-[#24201A] text-xs font-medium text-[#7E602D] dark:text-[#E2C282] hover:bg-[#EAE3D5] dark:hover:bg-[#2E2921] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+            {linkedVaultUsername ? `Cloud: @${linkedVaultUsername}` : 'Cloud Vault'}
           </button>
 
           {files.length > 0 && (
-            <button
-              type="button"
-              onClick={onRebuildFullZip}
-              disabled={packingProgress !== null}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#9E7B3E]/50 dark:border-[#C29B57]/50 bg-[#F3EFE6] dark:bg-[#24201A] text-xs font-medium text-[#7E602D] dark:text-[#D5B272] hover:bg-[#EAE3D5] dark:hover:bg-[#2E2921] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <PackageCheck className="h-3.5 w-3.5" aria-hidden="true" />
-              {packingProgress !== null ? `Packing ${packingProgress}%` : 'Download Full ZIP'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onRebuildFullZip}
+                disabled={packingProgress !== null}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#9E7B3E]/50 dark:border-[#C29B57]/50 bg-[#F3EFE6] dark:bg-[#24201A] text-xs font-medium text-[#7E602D] dark:text-[#D5B272] hover:bg-[#EAE3D5] dark:hover:bg-[#2E2921] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <PackageCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                {packingProgress !== null ? `Packing ${packingProgress}%` : 'Download ZIP'}
+              </button>
+
+              <button
+                type="button"
+                onClick={onClearWorkspaceRequest}
+                aria-label="Clear workspace cache"
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-red-200 dark:border-red-900/50 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Clear
+              </button>
+            </>
           )}
         </div>
       </div>
 
-      {/* Extraction Progress */}
+      {/* Extraction & Auto-Enhance Batch Progress */}
       {progress && progress.phase !== 'complete' && (
         <div
           role="status"
           aria-live="polite"
           className="rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-4"
         >
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-[#181715] dark:text-[#F4F0E8] truncate">
-              Extracting: {progress.currentFile}
+              {progress.totalArchives && progress.totalArchives > 1
+                ? `Archive ${progress.archiveIndex}/${progress.totalArchives} (${progress.archiveName}) · `
+                : ''}
+              {progress.phase === 'enhancing' ? 'Auto-enhancing photo: ' : 'Extracting: '}
+              {progress.currentFile}
             </span>
             <span className="font-mono tabular-nums text-[#8C6B32] dark:text-[#C29B57]">
-              {progress.percent}% ({progress.processedFiles} files)
+              {progress.percent}% ({progress.processedFiles}/{progress.totalFiles || progress.processedFiles})
             </span>
           </div>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#EFE9DD] dark:bg-[#2A2620]">
@@ -484,11 +569,11 @@ export function WorkspaceView({
             <Archive className="h-7 w-7" aria-hidden="true" />
           </div>
           <h2 className="mt-4 font-serif text-3xl font-medium text-[#181715] dark:text-[#F4F0E8]">
-            Drop a ZIP archive to begin
+            Drop one or more ZIP archives to begin
           </h2>
           <p className="mx-auto mt-2 max-w-md text-sm text-[#6B655D] dark:text-[#A39B8E]">
-            Unpack photography, audio, video, PDFs, and text files inside your browser. Files stay
-            private on your device. Recommended up to 500 MB per archive.
+            Upload multiple archives in one take — each ZIP unpacks into its own folder inside
+            your browser and auto-enhances extracted photos when enabled.
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <button
@@ -497,7 +582,7 @@ export function WorkspaceView({
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311] text-sm font-medium hover:opacity-90 transition-opacity"
             >
               <Upload className="h-4 w-4" />
-              Select ZIP File
+              Select ZIP Files
             </button>
             <button
               type="button"
@@ -506,15 +591,26 @@ export function WorkspaceView({
             >
               Load Sample Creative Archive
             </button>
+            <button
+              type="button"
+              onClick={() => onOpenCloudVault('unlock')}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg border border-[#9E7B3E]/50 dark:border-[#C29B57]/50 bg-[#F3EFE6] dark:bg-[#24201A] text-sm font-medium text-[#7E602D] dark:text-[#E2C282] hover:bg-[#EAE3D5] dark:hover:bg-[#2E2921] transition-colors"
+            >
+              <Cloud className="h-4 w-4" aria-hidden="true" />
+              Unlock Cloud Vault
+            </button>
           </div>
         </div>
       )}
 
-      {/* Active Workspace Split */}
+      {/* Active Workspace Split: Side-by-side at md+ with sticky preview inspector */}
       {files.length > 0 && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <div
+          data-testid="workspace-split-grid"
+          className="grid grid-cols-1 md:grid-cols-12 gap-4 lg:gap-5 items-start"
+        >
           {/* Left: Folder Tree */}
-          <div className="lg:col-span-3 rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5">
+          <div className="md:col-span-3 md:sticky md:top-[76px] rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5">
             <div className="flex items-center justify-between px-1 pb-2.5 border-b border-[#E5DFD3] dark:border-[#2C2924]">
               <span className="text-xs font-semibold uppercase tracking-wider text-[#6B655D] dark:text-[#A39B8E]">
                 Folders
@@ -564,13 +660,13 @@ export function WorkspaceView({
               </form>
             )}
 
-            <div className="mt-2.5 max-h-[440px] overflow-y-auto space-y-0.5">
+            <div className="mt-2.5 max-h-[240px] md:max-h-[calc(100vh-220px)] overflow-y-auto space-y-0.5">
               {renderFolderNode(folderTree)}
             </div>
           </div>
 
           {/* Center: Explorer + Filter Bar */}
-          <div className="lg:col-span-5 space-y-3.5">
+          <div className="md:col-span-5 space-y-3.5">
             {/* Search, Sort, View Controls */}
             <div className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5 space-y-3">
               {/* Breadcrumbs */}
@@ -726,6 +822,32 @@ export function WorkspaceView({
                     {selectedFiles.length} selected
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {selectedEnhanceable.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={enhancingBusy}
+                        onClick={() => onEnhanceImages(selectedEnhanceable, 'natural')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#9E7B3E]/50 bg-white dark:bg-[#1E1C19] text-[#7E602D] dark:text-[#D5B272] font-medium hover:bg-[#FAF8F4] disabled:opacity-50"
+                      >
+                        {enhancingBusy ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" />
+                        )}
+                        Enhance ({selectedEnhanceable.length})
+                      </button>
+                    )}
+                    {selectedRevertable.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={enhancingBusy}
+                        onClick={() => onRevertImages(selectedRevertable)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#D8D0C2] dark:border-[#3A352E] bg-white dark:bg-[#1E1C19] text-[#6B655D] dark:text-[#A39B8E] font-medium hover:text-[#181715] dark:hover:text-[#F4F0E8]"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Revert
+                      </button>
+                    )}
                     {selectedImages.length > 0 && (
                       <button
                         type="button"
@@ -733,7 +855,7 @@ export function WorkspaceView({
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] font-medium hover:opacity-90"
                       >
                         <ImagePlus className="h-3 w-3" />
-                        Send {selectedImages.length} to Slideshow
+                        Slideshow ({selectedImages.length})
                       </button>
                     )}
                     <button
@@ -742,7 +864,7 @@ export function WorkspaceView({
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#D8D0C2] dark:border-[#3A352E] bg-white dark:bg-[#1E1C19] text-[#181715] dark:text-[#F4F0E8] font-medium"
                     >
                       <Download className="h-3 w-3" />
-                      Download ZIP
+                      ZIP
                     </button>
                     <button
                       type="button"
@@ -757,12 +879,12 @@ export function WorkspaceView({
               )}
             </div>
 
-            {/* File Grid or List */}
+            {/* Bounded Scroll File Grid or List — keeps Sticky Preview beside the explorer */}
             <div
               tabIndex={0}
               onKeyDown={handleGridKeyDown}
               aria-label="Extracted files list"
-              className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5 focus:outline-none"
+              className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5 md:max-h-[calc(100vh-290px)] overflow-y-auto focus:outline-none"
             >
               {visibleFiles.length === 0 ? (
                 <div className="py-12 text-center">
@@ -815,9 +937,13 @@ export function WorkspaceView({
                         <button
                           type="button"
                           onClick={() => setActiveFileId(file.id)}
+                          onDoubleClick={() => {
+                            setActiveFileId(file.id);
+                            setLightboxOpen(true);
+                          }}
                           className="w-full text-left"
                         >
-                          <div className="aspect-[4/3] w-full overflow-hidden rounded-lg bg-[#EFE9DD] dark:bg-[#221F1A] flex items-center justify-center">
+                          <div className="relative aspect-[4/3] w-full overflow-hidden rounded-lg bg-[#EFE9DD] dark:bg-[#221F1A] flex items-center justify-center">
                             {file.category === 'image' && file.blobUrl ? (
                               <img
                                 src={file.blobUrl}
@@ -826,6 +952,14 @@ export function WorkspaceView({
                               />
                             ) : (
                               renderFileIcon(file)
+                            )}
+                            {file.enhancedPreset && (
+                              <span
+                                title={`Enhanced (${file.enhancedPreset})`}
+                                className="absolute top-1.5 right-1.5 inline-flex items-center justify-center rounded-full bg-black/65 p-1 text-[#E5C17A]"
+                              >
+                                <Sparkles className="h-2.5 w-2.5" />
+                              </span>
                             )}
                           </div>
                           <p className="mt-2 truncate text-xs font-medium text-[#181715] dark:text-[#F4F0E8]">
@@ -873,6 +1007,10 @@ export function WorkspaceView({
                           <button
                             type="button"
                             onClick={() => setActiveFileId(file.id)}
+                            onDoubleClick={() => {
+                              setActiveFileId(file.id);
+                              setLightboxOpen(true);
+                            }}
                             className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
                           >
                             <div className="h-9 w-9 shrink-0 overflow-hidden rounded-md bg-[#EFE9DD] dark:bg-[#221F1A] flex items-center justify-center">
@@ -887,8 +1025,11 @@ export function WorkspaceView({
                               )}
                             </div>
                             <div className="min-w-0">
-                              <p className="truncate text-xs font-medium text-[#181715] dark:text-[#F4F0E8]">
-                                {file.name}
+                              <p className="truncate text-xs font-medium text-[#181715] dark:text-[#F4F0E8] flex items-center gap-1.5">
+                                <span className="truncate">{file.name}</span>
+                                {file.enhancedPreset && (
+                                  <Sparkles className="h-3 w-3 shrink-0 text-[#9E7B3E] dark:text-[#C29B57]" />
+                                )}
                               </p>
                               <p className="truncate text-[11px] font-mono tabular-nums text-[#6B655D] dark:text-[#A39B8E]">
                                 {file.folderPath || 'Root'} · {formatBytes(file.size)}
@@ -923,18 +1064,58 @@ export function WorkspaceView({
             </div>
           </div>
 
-          {/* Right: Live Media Previewer */}
-          <div className="lg:col-span-4 lg:sticky lg:top-20">
+          {/* Right: Sticky Side-by-Side Media Previewer */}
+          <div className="md:col-span-4 md:sticky md:top-[76px] self-start">
             <MediaPreviewer
               file={activeFile}
+              enhancingBusy={enhancingBusy}
               onClose={() => setActiveFileId(null)}
+              onOpenLightbox={() => setLightboxOpen(true)}
               onDownload={onDownloadSingle}
+              onEnhanceImage={(f, preset) => onEnhanceImages([f], preset)}
+              onRevertImage={(f) => onRevertImages([f])}
               onAddToSlideshow={(f) => onSendImagesToSlideshow([f])}
               onUseAsAudio={onUseAudioInSlideshow}
             />
           </div>
         </div>
       )}
+
+      {/* Compact Sticky Mobile Preview Trigger so preview never disappears down the page */}
+      {activeFile && !lightboxOpen && (
+        <div className="md:hidden fixed bottom-4 inset-x-4 z-30 flex items-center justify-between gap-3 rounded-xl border border-[#D8D0C2] dark:border-[#3A352E] bg-[#FAF8F4]/95 dark:bg-[#1E1C19]/95 backdrop-blur-md px-3.5 py-2.5 shadow-xl">
+          <div className="min-w-0">
+            <p className="truncate text-xs font-semibold text-[#181715] dark:text-[#F4F0E8]">
+              {activeFile.name}
+            </p>
+            <p className="text-[11px] font-mono text-[#6B655D] dark:text-[#A39B8E]">
+              {formatBytes(activeFile.size)}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLightboxOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] px-3 py-1.5 text-xs font-medium text-[#FAF8F4] dark:text-[#141311] shrink-0"
+          >
+            <Expand className="h-3.5 w-3.5" />
+            Open Preview
+          </button>
+        </div>
+      )}
+
+      {/* Fullscreen Lightbox Popup */}
+      <LightboxModal
+        file={lightboxOpen ? activeFile : null}
+        files={visibleFiles}
+        enhancingBusy={enhancingBusy}
+        onSelectFile={(id) => setActiveFileId(id)}
+        onClose={() => setLightboxOpen(false)}
+        onDownload={onDownloadSingle}
+        onEnhanceImage={(f, preset) => onEnhanceImages([f], preset)}
+        onRevertImage={(f) => onRevertImages([f])}
+        onAddToSlideshow={(f) => onSendImagesToSlideshow([f])}
+        onUseAsAudio={onUseAudioInSlideshow}
+      />
 
       {/* Floating File Context Menu */}
       {contextMenu && (
@@ -948,12 +1129,27 @@ export function WorkspaceView({
             role="menuitem"
             onClick={() => {
               setActiveFileId(contextMenu.file.id);
+              setLightboxOpen(true);
               setContextMenu(null);
             }}
             className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2620]"
           >
-            <FileText className="h-3.5 w-3.5" /> Preview
+            <Expand className="h-3.5 w-3.5" /> Open in Lightbox
           </button>
+
+          {canEnhanceWorkspaceImage(contextMenu.file) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onEnhanceImages([contextMenu.file], 'natural');
+                setContextMenu(null);
+              }}
+              className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#8C6B32] dark:text-[#C29B57] hover:bg-[#F3EFE6] dark:hover:bg-[#2A2620]"
+            >
+              <Sparkles className="h-3.5 w-3.5" /> Auto Enhance Photo
+            </button>
+          )}
 
           <button
             type="button"

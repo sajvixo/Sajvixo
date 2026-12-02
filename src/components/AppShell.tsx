@@ -2,6 +2,7 @@ import { ReactNode, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Cloud,
   Film,
   FolderArchive,
   Home,
@@ -22,10 +23,12 @@ interface AppShellProps {
   fileCount: number;
   slideCount: number;
   storageUsedBytes: number;
+  linkedVaultUsername: string | null;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
   onNavigate: (section: AppSection) => void;
   onUploadTrigger: () => void;
+  onOpenCloudVault: () => void;
   children: ReactNode;
 }
 
@@ -36,10 +39,12 @@ export function AppShell({
   fileCount,
   slideCount,
   storageUsedBytes,
+  linkedVaultUsername,
   onToggleSidebar,
   onToggleTheme,
   onNavigate,
   onUploadTrigger,
+  onOpenCloudVault,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -107,6 +112,32 @@ export function AppShell({
         </div>
 
         <div className="space-y-2 border-t border-[#E5DFD3] dark:border-[#2C2924] pt-3">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenCloudVault();
+              setMobileMenuOpen(false);
+            }}
+            title={
+              linkedVaultUsername
+                ? `Cloud Vault (${linkedVaultUsername})`
+                : 'Open Cloud Vault'
+            }
+            className={`w-full flex items-center justify-between gap-2 rounded-lg border border-[#D8D0C2] dark:border-[#34302A] bg-white/80 dark:bg-[#221F1A] px-3 py-2 text-xs font-medium text-[#181715] dark:text-[#F4F0E8] hover:border-[#9E7B3E] dark:hover:border-[#C29B57] transition-colors ${
+              compact ? 'justify-center' : ''
+            }`}
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <Cloud className="h-3.5 w-3.5 shrink-0 text-[#8C6B32] dark:text-[#C29B57]" aria-hidden="true" />
+              {!compact && <span className="truncate">Cloud Vault</span>}
+            </span>
+            {!compact && linkedVaultUsername && (
+              <span className="max-w-[78px] truncate font-mono text-[10px] text-[#8C6B32] dark:text-[#C29B57]">
+                @{linkedVaultUsername}
+              </span>
+            )}
+          </button>
+
           {!compact && (
             <div className="px-2 py-1.5 text-xs text-[#6B655D] dark:text-[#A39B8E]">
               <p className="font-medium text-[#181715] dark:text-[#F4F0E8]">Local Cache</p>

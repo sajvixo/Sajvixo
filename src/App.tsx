@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from './components/AppShell';
+import { CloudVaultModal, type CloudVaultTab } from './components/CloudVaultModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { DashboardView } from './components/DashboardView';
 import { LandingPage } from './components/LandingPage';
@@ -12,6 +13,7 @@ import type {
   ArchiveSecurityReport,
   AspectRatio,
   AudioTrack,
+  EnhancePreset,
   ExtractionProgress,
   RecentArchiveRecord,
   SavedSlideshowRecord,
@@ -21,6 +23,7 @@ import type {
   WorkspaceFile,
   WorkspacePreferences,
 } from './types/workspace';
+import { mergeFolderLists, scopeArchiveToFolder } from './utils/archiveMerge';
 import {
   computeUpdatedPath,
   detectMediaCategory,
@@ -29,10 +32,10 @@ import {
   sanitizeArchivePath,
 } from './utils/archiveSecurity';
 import { measureImageMetrics } from './utils/imageAnalysis';
+import { canEnhanceWorkspaceImage, enhanceImageBytes } from './utils/imageEnhance';
 import { computeTotalSlideshowDuration } from './utils/magicArrange';
 import { createSampleCreativeZip } from './utils/sampleArchive';
 import {
-  DEFAULT_PREFERENCES,
   estimateLocalStorageUsage,
   loadMetaValue,
   loadPreferencesSync,
@@ -49,6 +52,12 @@ import {
   saveWorkspaceFiles,
 } from './utils/storage';
 import { applySlideshowTemplate, getSlideshowTemplate } from './utils/templates';
+import {
+  clearCloudVaultContents,
+  type CloudVaultProgress,
+  loadWorkspaceFromCloudVault,
+  saveWorkspaceToCloudVault,
+} from './utils/cloudVault';
 import {
   buildZipArchive,
   extractZipArchive,
@@ -88,6 +97,7 @@ export default function App() {
 
   const [progress, setProgress] = useState<ExtractionProgress | null>(null);
   const [packingProgress, setPackingProgress] = useState<number | null>(null);
+  const [enhancingBusy, setEnhancingBusy] = useState(false);
   const [securityReport, setSecurityReport] = useState<ArchiveSecurityReport | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -107,9 +117,27 @@ export default function App() {
 
   const [confirmState, setConfirmState] = useState<ConfirmState>(null);
 
+  // Cloud Vault cross-device state (never persists secret key)
+  const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [cloudModalTab, setCloudModalTab] = useState<CloudVaultTab>('save');
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudProgress, setCloudProgress] = useState<CloudVaultProgress | null>(null);
+  const [cloudLastSavedAt, setCloudLastSavedAt] = useState<number | null>(null);
+  const [linkedVaultUsername, setLinkedVaultUsername] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('sajvixo_vault_handle');
+    } catch {
+      return null;
+    }
+  });
+
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const filesRef = useRef<WorkspaceFile[]>([]);
   filesRef.current = files;
+  const foldersRef = useRef<string[]>([]);
+  foldersRef.current = explicitFolders;
+  const prefsRef = useRef<WorkspacePreferences>(prefs);
+  prefsRef.current = prefs;
 
   // Apply light/dark class on <html>
   useEffect(() => {
@@ -269,82 +297,189 @@ export default function App() {
     }
   }, []);
 
-  const handleExtractZipFile = useCallback(
-    async (file: File) => {
-      setErrorMessage(null);
-      setStatusMessage(null);
-      setSecurityReport(null);
+  const handleExtractZipFiles = useCallback(async (input: File | File[] | FileList) => {
+    const queue: File[] =
+      input instanceof File
+        ? [input]
+        : Array.from(input).filter(Boolean);
 
-      if (!file.name.toLowerCase().endsWith('.zip') && file.type !== 'application/zip') {
-        setErrorMessage(`"${file.name}" does not appear to be a .zip archive.`);
-        setActiveSection('workspace');
-        return;
+    if (queue.length === 0) return;
+
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setSecurityReport(null);
+    setActiveSection('workspace');
+
+    let workingFiles = [...filesRef.current];
+    let workingFolders = [...foldersRef.current];
+    const batchErrors: string[] = [];
+    const createdRoots: string[] = [];
+    const recentBatchEntries: RecentArchiveRecord[] = [];
+    let lastReport: ArchiveSecurityReport | null = null;
+    let totalExtractedCount = 0;
+    let totalAutoEnhancedCount = 0;
+
+    for (let i = 0; i < queue.length; i++) {
+      const file = queue[i];
+      const isZip =
+        file.name.toLowerCase().endsWith('.zip') ||
+        file.type === 'application/zip' ||
+        file.type === 'application/x-zip-compressed';
+
+      if (!isZip) {
+        batchErrors.push(`"${file.name}" is not a .zip archive.`);
+        continue;
       }
 
       if (file.size > 150 * 1024 * 1024) {
         setStatusMessage(
-          `Large archive (${(file.size / (1024 * 1024)).toFixed(1)} MB) — extracting in Web Worker...`
+          `Large archive "${file.name}" (${(file.size / (1024 * 1024)).toFixed(1)} MB) — extracting in Web Worker...`
         );
       }
 
-      setActiveSection('workspace');
-
       try {
-        const result = await extractZipArchive(file, (prog) => setProgress(prog));
-        setProgress(null);
-        setSecurityReport(result.report);
+        const result = await extractZipArchive(file, (prog) =>
+          setProgress({
+            ...prog,
+            archiveIndex: i + 1,
+            totalArchives: queue.length,
+            archiveName: file.name,
+          })
+        );
+
+        lastReport = result.report;
 
         if (!result.report.valid) {
           result.files.forEach((f) => f.blobUrl && URL.revokeObjectURL(f.blobUrl));
-          setErrorMessage(
-            result.report.warnings[0]?.message ||
-              'Archive failed security validation and was blocked.'
+          batchErrors.push(
+            `${file.name}: ${
+              result.report.warnings[0]?.message ||
+              'Failed security validation and was blocked.'
+            }`
           );
-          return;
+          continue;
         }
 
-        // Revoke old URLs before replacing workspace
-        filesRef.current.forEach((f) => f.blobUrl && URL.revokeObjectURL(f.blobUrl));
-
-        setFiles(result.files);
-        setExplicitFolders(result.folders);
-        await Promise.all([
-          saveWorkspaceFiles(result.files),
-          saveMetaValue('explicitFolders', result.folders),
-        ]);
-
-        const totalSize = result.files.reduce((sum, f) => sum + f.size, 0);
-        const recentEntry: RecentArchiveRecord = {
-          id: `arch-${Date.now()}`,
-          archiveName: file.name,
-          fileCount: result.files.length,
-          totalSize,
-          openedAt: Date.now(),
-          foldersCount: result.folders.length,
-        };
-        setRecentArchives((prev) => {
-          const next = [
-            recentEntry,
-            ...prev.filter((r) => r.archiveName !== file.name),
-          ].slice(0, 8);
-          saveRecentArchives(next);
-          return next;
-        });
-
-        setStatusMessage(
-          `Extracted ${result.files.length} files from "${file.name}" inside your browser.`
+        const scoped = scopeArchiveToFolder(
+          result.files,
+          result.folders,
+          file.name,
+          workingFiles,
+          workingFolders
         );
+
+        let preparedFiles = scoped.files;
+
+        if (prefsRef.current.autoEnhanceOnUpload) {
+          const enhanceTargets = preparedFiles.filter((f) =>
+            canEnhanceWorkspaceImage(f)
+          );
+          if (enhanceTargets.length > 0) {
+            const enhancedMap = new Map<string, WorkspaceFile>();
+            for (let imgIdx = 0; imgIdx < enhanceTargets.length; imgIdx++) {
+              const target = enhanceTargets[imgIdx];
+              setProgress({
+                phase: 'enhancing',
+                percent: Math.round(((imgIdx + 1) / enhanceTargets.length) * 100),
+                processedFiles: imgIdx + 1,
+                totalFiles: enhanceTargets.length,
+                currentFile: target.name,
+                archiveIndex: i + 1,
+                totalArchives: queue.length,
+                archiveName: file.name,
+              });
+              try {
+                const res = await enhanceImageBytes(
+                  target.data,
+                  target.mimeType,
+                  'natural'
+                );
+                if (target.blobUrl) URL.revokeObjectURL(target.blobUrl);
+                enhancedMap.set(target.id, {
+                  ...target,
+                  originalData: target.data,
+                  originalSize: target.size,
+                  data: res.data,
+                  size: res.data.byteLength,
+                  mimeType: res.mimeType,
+                  blobUrl: res.blobUrl,
+                  enhancedPreset: 'natural',
+                });
+                totalAutoEnhancedCount += 1;
+              } catch {
+                // Keep original image cleanly if canvas enhancement fails on edge codec
+              }
+            }
+            preparedFiles = preparedFiles.map(
+              (f) => enhancedMap.get(f.id) ?? f
+            );
+          }
+        }
+
+        workingFiles = [...workingFiles, ...preparedFiles];
+        workingFolders = mergeFolderLists(workingFolders, scoped.folders);
+        createdRoots.push(scoped.rootFolder);
+        totalExtractedCount += preparedFiles.length;
+
+        const archiveTotalSize = preparedFiles.reduce((sum, f) => sum + f.size, 0);
+        recentBatchEntries.push({
+          id: `arch-${Date.now()}-${i}`,
+          archiveName: file.name,
+          fileCount: preparedFiles.length,
+          totalSize: archiveTotalSize,
+          openedAt: Date.now(),
+          foldersCount: scoped.folders.length,
+        });
       } catch (err) {
-        setProgress(null);
-        setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : 'Could not unpack this ZIP file. It may be corrupted or unsupported.'
+        batchErrors.push(
+          `${file.name}: ${
+            err instanceof Error
+              ? err.message
+              : 'Could not unpack this ZIP file. It may be corrupted or unsupported.'
+          }`
         );
       }
-    },
-    []
-  );
+    }
+
+    setProgress(null);
+    if (lastReport) setSecurityReport(lastReport);
+
+    if (createdRoots.length > 0) {
+      setFiles(workingFiles);
+      setExplicitFolders(workingFolders);
+      await Promise.all([
+        saveWorkspaceFiles(workingFiles),
+        saveMetaValue('explicitFolders', workingFolders),
+      ]);
+
+      setRecentArchives((prev) => {
+        const uploadedNames = new Set(recentBatchEntries.map((r) => r.archiveName));
+        const next = [
+          ...recentBatchEntries.reverse(),
+          ...prev.filter((r) => !uploadedNames.has(r.archiveName)),
+        ].slice(0, 10);
+        saveRecentArchives(next);
+        return next;
+      });
+
+      const enhanceNote =
+        totalAutoEnhancedCount > 0
+          ? ` · ${totalAutoEnhancedCount} photo${totalAutoEnhancedCount === 1 ? '' : 's'} auto-enhanced`
+          : '';
+      const folderPreview =
+        createdRoots.length === 1
+          ? `folder "${createdRoots[0]}"`
+          : `${createdRoots.length} folders (${createdRoots.join(', ')})`;
+
+      setStatusMessage(
+        `Merged ${totalExtractedCount} file${totalExtractedCount === 1 ? '' : 's'} into ${folderPreview}${enhanceNote}.`
+      );
+    }
+
+    if (batchErrors.length > 0) {
+      setErrorMessage(batchErrors.join(' | '));
+    }
+  }, []);
 
   const handleLoadSampleArchive = useCallback(async () => {
     try {
@@ -358,14 +493,126 @@ export default function App() {
         currentFile: 'Building sample archive...',
       });
       const sampleZip = await createSampleCreativeZip();
-      await handleExtractZipFile(sampleZip);
+      await handleExtractZipFiles([sampleZip]);
     } catch (err) {
       setProgress(null);
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load sample archive.'
       );
     }
-  }, [handleExtractZipFile]);
+  }, [handleExtractZipFiles]);
+
+  const handleEnhanceImages = useCallback(
+    async (targets: WorkspaceFile[], preset: EnhancePreset = 'natural') => {
+      const validTargets = targets.filter((f) => canEnhanceWorkspaceImage(f));
+      if (validTargets.length === 0) return;
+
+      setEnhancingBusy(true);
+      setErrorMessage(null);
+
+      try {
+        const updatedMap = new Map<string, WorkspaceFile>();
+        const slideUrlUpdates = new Map<string, string>();
+
+        for (const file of validTargets) {
+          const cleanSource = file.originalData ?? file.data;
+          const cleanOriginalSize = file.originalSize ?? file.size;
+          const res = await enhanceImageBytes(cleanSource, file.mimeType, preset);
+
+          if (file.blobUrl) URL.revokeObjectURL(file.blobUrl);
+
+          const updated: WorkspaceFile = {
+            ...file,
+            originalData: cleanSource,
+            originalSize: cleanOriginalSize,
+            data: res.data,
+            size: res.data.byteLength,
+            mimeType: res.mimeType,
+            blobUrl: res.blobUrl,
+            enhancedPreset: preset,
+          };
+          updatedMap.set(file.id, updated);
+          slideUrlUpdates.set(file.id, res.blobUrl);
+        }
+
+        const nextFiles = filesRef.current.map((f) => updatedMap.get(f.id) ?? f);
+        setFiles(nextFiles);
+        await saveWorkspaceFiles(nextFiles);
+
+        if (slideUrlUpdates.size > 0) {
+          setSlides((prev) =>
+            prev.map((s) =>
+              slideUrlUpdates.has(s.fileId)
+                ? { ...s, url: slideUrlUpdates.get(s.fileId)! }
+                : s
+            )
+          );
+        }
+
+        setStatusMessage(
+          validTargets.length === 1
+            ? `Enhanced "${validTargets[0].name}" (${preset} preset).`
+            : `Enhanced ${validTargets.length} photos (${preset} preset).`
+        );
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Unable to enhance selected photo(s).'
+        );
+      } finally {
+        setEnhancingBusy(false);
+      }
+    },
+    []
+  );
+
+  const handleRevertImages = useCallback(async (targets: WorkspaceFile[]) => {
+    const revertable = targets.filter((f) => Boolean(f.originalData));
+    if (revertable.length === 0) return;
+
+    const updatedMap = new Map<string, WorkspaceFile>();
+    const slideUrlUpdates = new Map<string, string>();
+
+    for (const file of revertable) {
+      const orig = file.originalData!;
+      const origMime = getMimeType(file.name);
+      const copy = new Uint8Array(orig.byteLength);
+      copy.set(orig);
+      const blobUrl = URL.createObjectURL(new Blob([copy], { type: origMime }));
+      if (file.blobUrl) URL.revokeObjectURL(file.blobUrl);
+
+      updatedMap.set(file.id, {
+        ...file,
+        data: orig,
+        size: file.originalSize ?? orig.byteLength,
+        mimeType: origMime,
+        blobUrl,
+        originalData: undefined,
+        originalSize: undefined,
+        enhancedPreset: undefined,
+      });
+      slideUrlUpdates.set(file.id, blobUrl);
+    }
+
+    const nextFiles = filesRef.current.map((f) => updatedMap.get(f.id) ?? f);
+    setFiles(nextFiles);
+    await saveWorkspaceFiles(nextFiles);
+
+    if (slideUrlUpdates.size > 0) {
+      setSlides((prev) =>
+        prev.map((s) =>
+          slideUrlUpdates.has(s.fileId)
+            ? { ...s, url: slideUrlUpdates.get(s.fileId)! }
+            : s
+        )
+      );
+    }
+
+    setStatusMessage(
+      revertable.length === 1
+        ? `Restored original pixels for "${revertable[0].name}".`
+        : `Restored originals for ${revertable.length} photos.`
+    );
+  }, []);
 
   const handleCreateFolder = useCallback(
     (rawPath: string) => {
@@ -699,11 +946,172 @@ export default function App() {
     const blob = await buildZipArchive(
       originFiles.map((f, idx) => ({
         path: `${String(idx + 1).padStart(2, '0')}-${f.name}`,
-        data: f.data,
+        data: f.originalData ?? f.data,
       }))
     );
     triggerBlobDownload(blob, `${studioTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'slideshow'}-originals.zip`);
   }, [files, slides, studioTitle]);
+
+  const openCloudVaultModal = useCallback(
+    (tab?: CloudVaultTab) => {
+      setCloudModalTab(tab ?? (filesRef.current.length > 0 ? 'save' : 'unlock'));
+      setCloudModalOpen(true);
+    },
+    []
+  );
+
+  const handleSaveCloudVault = useCallback(
+    async ({
+      username,
+      secretKey,
+      compactMode,
+    }: {
+      username: string;
+      secretKey: string;
+      compactMode: boolean;
+    }) => {
+      setCloudBusy(true);
+      setCloudProgress({
+        phase: 'packing',
+        percent: 5,
+        detail: 'Preparing workspace snapshot...',
+      });
+      try {
+        const result = await saveWorkspaceToCloudVault({
+          username,
+          secretKey,
+          files: filesRef.current,
+          explicitFolders: foldersRef.current,
+          studioTitle,
+          studioTemplateId,
+          aspectRatio,
+          musicVolume,
+          slides,
+          audioTrack,
+          compactMode,
+          onProgress: setCloudProgress,
+        });
+        setLinkedVaultUsername(result.normalizedUsername);
+        setCloudLastSavedAt(Date.now());
+        try {
+          localStorage.setItem('sajvixo_vault_handle', result.normalizedUsername);
+        } catch {
+          // Ignore storage fallback
+        }
+        const skippedNote =
+          result.skippedHeavyFiles > 0
+            ? ` (${result.skippedHeavyFiles} heavy non-image file(s) >3 MB omitted in compact mode)`
+            : '';
+        setStatusMessage(
+          `Saved encrypted Cloud Vault "@${result.normalizedUsername}" persistently (${result.chunkCount} slices)${skippedNote}.`
+        );
+      } finally {
+        setCloudBusy(false);
+        setCloudProgress(null);
+      }
+    },
+    [studioTitle, studioTemplateId, aspectRatio, musicVolume, slides, audioTrack]
+  );
+
+  const handleUnlockCloudVault = useCallback(
+    async ({
+      username,
+      secretKey,
+      mergeIntoExisting,
+    }: {
+      username: string;
+      secretKey: string;
+      mergeIntoExisting: boolean;
+    }) => {
+      setCloudBusy(true);
+      setCloudProgress({
+        phase: 'downloading',
+        percent: 8,
+        detail: 'Connecting to Cloud Vault...',
+      });
+      try {
+        const restored = await loadWorkspaceFromCloudVault({
+          username,
+          secretKey,
+          onProgress: setCloudProgress,
+        });
+
+        let nextFiles: WorkspaceFile[];
+        let nextFolders: string[];
+
+        if (mergeIntoExisting) {
+          const existingIds = new Set(filesRef.current.map((f) => f.id));
+          const dedupedIncoming = restored.files.map((f) =>
+            existingIds.has(f.id)
+              ? { ...f, id: `${f.id}-cloud-${Date.now()}` }
+              : f
+          );
+          nextFiles = [...filesRef.current, ...dedupedIncoming];
+          nextFolders = mergeFolderLists(foldersRef.current, restored.explicitFolders);
+        } else {
+          filesRef.current.forEach((f) => f.blobUrl && URL.revokeObjectURL(f.blobUrl));
+          nextFiles = restored.files;
+          nextFolders = restored.explicitFolders;
+        }
+
+        setFiles(nextFiles);
+        setExplicitFolders(nextFolders);
+
+        if (!mergeIntoExisting || slides.length === 0) {
+          setStudioTitle(restored.studio.title);
+          setStudioTemplateId(restored.studio.templateId);
+          setAspectRatio(restored.studio.aspectRatio);
+          setMusicVolume(restored.studio.musicVolume);
+          setSlides(restored.studio.slides);
+          setAudioTrack((prev) => {
+            if (prev?.url) URL.revokeObjectURL(prev.url);
+            return restored.studio.audioTrack;
+          });
+        }
+
+        await Promise.all([
+          saveWorkspaceFiles(nextFiles),
+          saveMetaValue('explicitFolders', nextFolders),
+        ]);
+
+        setLinkedVaultUsername(restored.normalizedUsername);
+        try {
+          localStorage.setItem('sajvixo_vault_handle', restored.normalizedUsername);
+        } catch {
+          // Ignore
+        }
+
+        setStatusMessage(
+          `Unlocked Cloud Vault "@${restored.normalizedUsername}" — restored ${restored.files.length} file(s) and ${restored.studio.slides.length} slide(s).`
+        );
+        setActiveSection('workspace');
+      } finally {
+        setCloudBusy(false);
+        setCloudProgress(null);
+      }
+    },
+    [slides.length]
+  );
+
+  const handleClearCloudVault = useCallback(
+    async ({ username, secretKey }: { username: string; secretKey: string }) => {
+      setCloudBusy(true);
+      setCloudProgress({
+        phase: 'finalizing',
+        percent: 50,
+        detail: 'Clearing Cloud Vault...',
+      });
+      try {
+        await clearCloudVaultContents({ username, secretKey });
+        setCloudLastSavedAt(null);
+        setStatusMessage(`Cleared Cloud Vault "@${username.trim().toLowerCase()}".`);
+      } finally {
+        setCloudBusy(false);
+        setCloudProgress(null);
+      }
+    },
+    []
+  );
 
   const workspaceImages = useMemo(
     () => files.filter((f) => f.category === 'image'),
@@ -720,10 +1128,12 @@ export default function App() {
         ref={zipInputRef}
         type="file"
         accept=".zip,application/zip,application/x-zip-compressed"
+        multiple
         className="hidden"
         onChange={(e: ChangeEvent<HTMLInputElement>) => {
-          const f = e.target.files?.[0];
-          if (f) handleExtractZipFile(f);
+          if (e.target.files && e.target.files.length > 0) {
+            handleExtractZipFiles(Array.from(e.target.files));
+          }
           e.target.value = '';
         }}
       />
@@ -752,20 +1162,22 @@ export default function App() {
           fileCount={files.length}
           slideCount={slides.length}
           storageUsedBytes={storageStats.usedBytes}
+          linkedVaultUsername={linkedVaultUsername}
           onToggleSidebar={() =>
             updatePrefs({ sidebarCollapsed: !prefs.sidebarCollapsed })
           }
           onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
           onNavigate={handleNavigate}
           onUploadTrigger={() => zipInputRef.current?.click()}
+          onOpenCloudVault={() => openCloudVaultModal()}
         >
           <AnimatePresence mode="wait">
             <motion.div
               key={activeSection}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.18 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
             >
               {activeSection === 'dashboard' && (
                 <DashboardView
@@ -773,7 +1185,8 @@ export default function App() {
                   recentArchives={recentArchives}
                   savedSlideshows={savedSlideshows}
                   storageStats={storageStats}
-                  onUploadZipFile={handleExtractZipFile}
+                  linkedVaultUsername={linkedVaultUsername}
+                  onUploadZipFiles={handleExtractZipFiles}
                   onUploadTrigger={() => zipInputRef.current?.click()}
                   onLoadSample={handleLoadSampleArchive}
                   onOpenWorkspace={() => handleNavigate('workspace')}
@@ -781,6 +1194,7 @@ export default function App() {
                     if (tplId) handleApplyTemplate(tplId);
                     handleNavigate('studio');
                   }}
+                  onOpenCloudVault={openCloudVaultModal}
                   onLoadSavedSlideshow={handleLoadSavedSlideshow}
                   onDeleteSavedSlideshow={handleDeleteSavedSlideshow}
                   onClearWorkspaceRequest={handleClearWorkspaceRequest}
@@ -794,13 +1208,14 @@ export default function App() {
                   prefs={prefs}
                   progress={progress}
                   packingProgress={packingProgress}
+                  enhancingBusy={enhancingBusy}
                   securityReport={securityReport}
                   errorMessage={errorMessage}
                   statusMessage={statusMessage}
                   onDismissError={() => setErrorMessage(null)}
                   onDismissStatus={() => setStatusMessage(null)}
                   onUpdatePrefs={updatePrefs}
-                  onUploadZipFile={handleExtractZipFile}
+                  onUploadZipFiles={handleExtractZipFiles}
                   onUploadTrigger={() => zipInputRef.current?.click()}
                   onLoadSample={handleLoadSampleArchive}
                   onCreateFolder={handleCreateFolder}
@@ -814,8 +1229,13 @@ export default function App() {
                     handleDownloadZipSubset(files, 'sajvixo-workspace.zip')
                   }
                   onRequestDeleteFiles={handleRequestDeleteFiles}
+                  onClearWorkspaceRequest={handleClearWorkspaceRequest}
+                  onEnhanceImages={handleEnhanceImages}
+                  onRevertImages={handleRevertImages}
                   onSendImagesToSlideshow={(imgs) => addWorkspaceImagesToSlideshow(imgs, true)}
                   onUseAudioInSlideshow={handleSelectWorkspaceAudio}
+                  linkedVaultUsername={linkedVaultUsername}
+                  onOpenCloudVault={openCloudVaultModal}
                 />
               )}
 
@@ -861,6 +1281,21 @@ export default function App() {
           </AnimatePresence>
         </AppShell>
       )}
+
+      <CloudVaultModal
+        open={cloudModalOpen}
+        initialTab={cloudModalTab}
+        linkedUsername={linkedVaultUsername}
+        files={files}
+        slides={slides}
+        busy={cloudBusy}
+        progress={cloudProgress}
+        lastSavedAt={cloudLastSavedAt}
+        onClose={() => setCloudModalOpen(false)}
+        onSaveVault={handleSaveCloudVault}
+        onUnlockVault={handleUnlockCloudVault}
+        onClearVault={handleClearCloudVault}
+      />
 
       <ConfirmDialog
         open={Boolean(confirmState)}

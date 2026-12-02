@@ -1,0 +1,229 @@
+{
+  "entities": {
+    "VaultHeader": {
+      "title": "VaultHeader",
+      "description": "Zero-knowledge encrypted workspace vault metadata header keyed by SHA-256 hashed username.",
+      "type": "object",
+      "properties": {
+        "vaultId": {
+          "type": "string",
+          "description": "64-character lowercase hex SHA-256 hash of normalized vault username.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "version": {
+          "type": "integer",
+          "description": "Vault envelope schema version (currently 1)."
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle state of the vault.",
+          "enum": ["pending", "active", "cleared"]
+        },
+        "writeNonce": {
+          "type": "string",
+          "description": "32-character hex public nonce rotated on every update to derive the next one-time writeProof.",
+          "minLength": 32,
+          "maxLength": 32,
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "writeProofHash": {
+          "type": "string",
+          "description": "64-character lowercase hex SHA-256 digest of the active writeProof.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "lastWriteProof": {
+          "type": "string",
+          "description": "Consumed writeProof from the previous writeNonce (empty string on initial create).",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^$|^[a-f0-9]{64}$"
+        },
+        "kdfSalt": {
+          "type": "string",
+          "description": "Base64-encoded 16-byte PBKDF2 salt for active revision.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "metaIv": {
+          "type": "string",
+          "description": "Base64-encoded 12-byte AES-GCM IV for wrappedMeta.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "wrappedMeta": {
+          "type": "string",
+          "description": "Base64-encoded AES-256-GCM encrypted summary metadata JSON.",
+          "minLength": 0,
+          "maxLength": 8192
+        },
+        "dataIv": {
+          "type": "string",
+          "description": "Base64-encoded 12-byte AES-GCM IV for the compressed archive stream.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "activeRevision": {
+          "type": "string",
+          "description": "Active committed revision identifier whose chunks form the workspace.",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^$|^[a-zA-Z0-9_-]{8,64}$"
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of chunks belonging to activeRevision (0 to 40)."
+        },
+        "totalCipherBytes": {
+          "type": "integer",
+          "description": "Total encrypted ciphertext byte count across activeRevision chunks."
+        },
+        "pendingRevision": {
+          "type": "string",
+          "description": "In-flight revision identifier during staged multi-batch upload.",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^$|^[a-zA-Z0-9_-]{8,64}$"
+        },
+        "pendingChunkCount": {
+          "type": "integer",
+          "description": "Expected chunk count for pendingRevision (0 to 40)."
+        },
+        "pendingBatchTokenHash": {
+          "type": "string",
+          "description": "SHA-256 digest of the upload batchToken required to create chunks for pendingRevision.",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^$|^[a-f0-9]{64}$"
+        },
+        "pendingKdfSalt": {
+          "type": "string",
+          "description": "PBKDF2 salt staged for pendingRevision.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "pendingMetaIv": {
+          "type": "string",
+          "description": "AES-GCM IV staged for pendingWrappedMeta.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "pendingWrappedMeta": {
+          "type": "string",
+          "description": "AES-GCM ciphertext metadata staged for pendingRevision.",
+          "minLength": 0,
+          "maxLength": 8192
+        },
+        "pendingDataIv": {
+          "type": "string",
+          "description": "AES-GCM IV staged for pendingRevision payload.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "pendingTotalCipherBytes": {
+          "type": "integer",
+          "description": "Total encrypted byte count staged for pendingRevision."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when vault was first created (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last vault header mutation."
+        }
+      },
+      "required": [
+        "vaultId",
+        "version",
+        "status",
+        "writeNonce",
+        "writeProofHash",
+        "lastWriteProof",
+        "kdfSalt",
+        "metaIv",
+        "wrappedMeta",
+        "dataIv",
+        "activeRevision",
+        "chunkCount",
+        "totalCipherBytes",
+        "pendingRevision",
+        "pendingChunkCount",
+        "pendingBatchTokenHash",
+        "pendingKdfSalt",
+        "pendingMetaIv",
+        "pendingWrappedMeta",
+        "pendingDataIv",
+        "pendingTotalCipherBytes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VaultChunk": {
+      "title": "VaultChunk",
+      "description": "Immutable bounded ciphertext slice belonging to a specific VaultHeader revision.",
+      "type": "object",
+      "properties": {
+        "vaultId": {
+          "type": "string",
+          "description": "Parent vault 64-hex identifier.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "revision": {
+          "type": "string",
+          "description": "Revision ID matching parent pendingRevision at creation time.",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]{8,64}$"
+        },
+        "index": {
+          "type": "integer",
+          "description": "Zero-based slice index (0 to 39)."
+        },
+        "dataB64": {
+          "type": "string",
+          "description": "Base64-encoded AES-256-GCM ciphertext bytes for this slice.",
+          "minLength": 1,
+          "maxLength": 620000
+        },
+        "batchToken": {
+          "type": "string",
+          "description": "One-time batch token verified via SHA-256 against parent pendingBatchTokenHash.",
+          "minLength": 32,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{32,64}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when chunk was written."
+        }
+      },
+      "required": [
+        "vaultId",
+        "revision",
+        "index",
+        "dataB64",
+        "batchToken",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/vaults/{vaultId}": {
+      "schema": { "$ref": "#/entities/VaultHeader" },
+      "description": "Encrypted zero-knowledge vault headers addressed by SHA-256(username)."
+    },
+    "/vaults/{vaultId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/VaultChunk" },
+      "description": "Immutable encrypted payload chunks scoped to a vault revision."
+    }
+  }
+}

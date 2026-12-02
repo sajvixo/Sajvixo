@@ -278,21 +278,21 @@ export function SlideshowStudio({
   const getScreenFrameClass = (fullscreenMode: boolean) => {
     if (fullscreenMode) {
       if (aspectRatio === '9:16') {
-        return 'h-[min(74vh,calc(88vw*16/9))] aspect-[9/16]';
+        return 'h-[min(74vh,calc(88vw*16/9))] aspect-[9/16] shrink-0';
       }
       if (aspectRatio === '1:1') {
-        return 'h-[min(74vh,86vw)] aspect-square';
+        return 'h-[min(74vh,86vw)] aspect-square shrink-0';
       }
-      return 'w-[min(88vw,calc(74vh*16/9))] aspect-[16/9]';
+      return 'w-[min(88vw,calc(74vh*16/9))] aspect-[16/9] shrink-0';
     }
 
     if (aspectRatio === '9:16') {
-      return 'h-[420px] sm:h-[470px] max-w-full aspect-[9/16]';
+      return 'h-[min(430px,56vh)] sm:h-[468px] max-w-full aspect-[9/16] shrink-0';
     }
     if (aspectRatio === '1:1') {
-      return 'h-[340px] sm:h-[440px] max-w-full aspect-square';
+      return 'h-[min(340px,50vh)] sm:h-[430px] max-w-full aspect-square shrink-0';
     }
-    return 'w-full max-w-[760px] aspect-[16/9]';
+    return 'w-full max-w-[780px] aspect-[16/9] shrink-0';
   };
 
   const frameRingClass =
@@ -346,6 +346,18 @@ export function SlideshowStudio({
             )}
           </motion.div>
         </AnimatePresence>
+
+        {/* Live Slide Playback Progress Line */}
+        {isPlaying && (
+          <motion.div
+            key={`progress-${activeSlide.id}-${clampedIndex}-${activeSlide.duration}`}
+            initial={{ scaleX: 0 }}
+            animate={{ scaleX: 1 }}
+            transition={{ duration: Math.max(0.5, activeSlide.duration), ease: 'linear' }}
+            style={{ transformOrigin: '0% 50%' }}
+            className="pointer-events-none absolute bottom-0 inset-x-0 h-[3px] bg-[#C29B57] z-10"
+          />
+        )}
       </div>
     );
   };
@@ -614,7 +626,7 @@ export function SlideshowStudio({
               </div>
 
               {/* Stable Theatre Viewport */}
-              <div className="min-h-[340px] sm:min-h-[500px] rounded-xl bg-[#12110F] border border-[#2C2924] p-4 sm:p-6 flex items-center justify-center overflow-hidden">
+              <div className="min-h-[240px] sm:min-h-[490px] rounded-xl bg-[#12110F] border border-[#2C2924] p-3 sm:p-5 flex items-center justify-center overflow-hidden">
                 {renderStage(false)}
               </div>
 
@@ -790,11 +802,11 @@ export function SlideshowStudio({
           <div className="xl:col-span-4 space-y-5">
             {/* Creative Templates */}
             <section className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="font-serif text-xl font-medium text-[#181715] dark:text-[#F4F0E8]">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-serif text-xl font-medium text-[#181715] dark:text-[#F4F0E8] shrink-0">
                   Creative Templates
                 </h2>
-                <span className="text-xs font-mono text-[#8C6B32] dark:text-[#C29B57]">
+                <span className="truncate text-[11px] font-mono text-[#8C6B32] dark:text-[#C29B57]">
                   {activeTemplate.name}
                 </span>
               </div>

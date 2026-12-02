@@ -1,5 +1,6 @@
 import type {
   AspectRatio,
+  EnhancePreset,
   RecentArchiveRecord,
   SavedSlideshowRecord,
   SlideshowTemplateId,
@@ -22,6 +23,7 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   defaultSlideDuration: 4,
   defaultAspectRatio: '16:9',
   sidebarCollapsed: false,
+  autoEnhanceOnUpload: true,
 };
 
 export interface PersistedSlideMeta {
@@ -59,6 +61,9 @@ interface StoredFileRecord {
   mimeType: string;
   lastModified: number;
   buffer: ArrayBuffer;
+  originalBuffer?: ArrayBuffer;
+  originalSize?: number;
+  enhancedPreset?: EnhancePreset;
 }
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -93,6 +98,12 @@ export async function saveWorkspaceFiles(files: WorkspaceFile[]): Promise<void> 
     for (const file of files) {
       const copy = new Uint8Array(file.data.byteLength);
       copy.set(file.data);
+      let originalCopy: ArrayBuffer | undefined;
+      if (file.originalData) {
+        const orig = new Uint8Array(file.originalData.byteLength);
+        orig.set(file.originalData);
+        originalCopy = orig.buffer;
+      }
       const record: StoredFileRecord = {
         id: file.id,
         name: file.name,
@@ -105,6 +116,9 @@ export async function saveWorkspaceFiles(files: WorkspaceFile[]): Promise<void> 
         mimeType: file.mimeType,
         lastModified: file.lastModified,
         buffer: copy.buffer,
+        originalBuffer: originalCopy,
+        originalSize: file.originalSize,
+        enhancedPreset: file.enhancedPreset,
       };
       store.put(record);
     }
@@ -136,6 +150,9 @@ export async function loadWorkspaceFiles(): Promise<WorkspaceFile[]> {
       const data = new Uint8Array(rec.buffer);
       const blob = new Blob([data], { type: rec.mimeType });
       const blobUrl = URL.createObjectURL(blob);
+      const originalData = rec.originalBuffer
+        ? new Uint8Array(rec.originalBuffer)
+        : undefined;
       return {
         id: rec.id,
         name: rec.name,
@@ -149,6 +166,9 @@ export async function loadWorkspaceFiles(): Promise<WorkspaceFile[]> {
         lastModified: rec.lastModified,
         data,
         blobUrl,
+        originalData,
+        originalSize: rec.originalSize,
+        enhancedPreset: rec.enhancedPreset,
       };
     });
   } catch {

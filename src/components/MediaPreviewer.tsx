@@ -3,30 +3,44 @@ import {
   Check,
   Copy,
   Download,
+  Expand,
   FileCode2,
   FileText,
   Film,
   ImagePlus,
+  Loader2,
   Maximize2,
   Minimize2,
   Music,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
   X,
 } from 'lucide-react';
-import type { WorkspaceFile } from '../types/workspace';
-import { formatBytes } from '../utils/archiveSecurity';
+import type { EnhancePreset, WorkspaceFile } from '../types/workspace';
+import { formatBytes, getMimeType } from '../utils/archiveSecurity';
+import { canEnhanceWorkspaceImage, ENHANCE_PRESETS } from '../utils/imageEnhance';
 
 interface MediaPreviewerProps {
   file: WorkspaceFile | null;
+  enhancingBusy?: boolean;
   onClose: () => void;
+  onOpenLightbox: (file: WorkspaceFile) => void;
   onDownload: (file: WorkspaceFile) => void;
+  onEnhanceImage: (file: WorkspaceFile, preset: EnhancePreset) => void;
+  onRevertImage: (file: WorkspaceFile) => void;
   onAddToSlideshow: (file: WorkspaceFile) => void;
   onUseAsAudio: (file: WorkspaceFile) => void;
 }
 
 export function MediaPreviewer({
   file,
+  enhancingBusy = false,
   onClose,
+  onOpenLightbox,
   onDownload,
+  onEnhanceImage,
+  onRevertImage,
   onAddToSlideshow,
   onUseAsAudio,
 }: MediaPreviewerProps) {
@@ -36,6 +50,8 @@ export function MediaPreviewer({
   const [audioError, setAudioError] = useState(false);
   const [prettyJson, setPrettyJson] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [compareActive, setCompareActive] = useState(false);
+  const [splitPercent, setSplitPercent] = useState(50);
 
   useEffect(() => {
     setZoomed(false);
@@ -43,7 +59,23 @@ export function MediaPreviewer({
     setVideoError(false);
     setAudioError(false);
     setCopied(false);
+    setCompareActive(false);
+    setSplitPercent(50);
   }, [file?.id]);
+
+  // Ephemeral Blob URL for original image pixels when enhanced so user can compare Before/After
+  const originalPreviewUrl = useMemo(() => {
+    if (!file?.originalData) return null;
+    const copy = new Uint8Array(file.originalData.byteLength);
+    copy.set(file.originalData);
+    return URL.createObjectURL(new Blob([copy], { type: getMimeType(file.name) }));
+  }, [file?.id, file?.originalData, file?.name]);
+
+  useEffect(() => {
+    return () => {
+      if (originalPreviewUrl) URL.revokeObjectURL(originalPreviewUrl);
+    };
+  }, [originalPreviewUrl]);
 
   const textContent = useMemo(() => {
     if (!file || file.category !== 'text') return '';
@@ -65,17 +97,23 @@ export function MediaPreviewer({
 
   if (!file) {
     return (
-      <div className="flex h-full min-h-[320px] flex-col items-center justify-center rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white/70 dark:bg-[#1B1916] p-8 text-center">
+      <div
+        data-testid="media-previewer-empty"
+        className="flex h-full min-h-[300px] flex-col items-center justify-center rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white/80 dark:bg-[#1B1916] p-8 text-center"
+      >
         <p className="font-serif text-2xl font-medium text-[#181715] dark:text-[#F4F0E8]">
           Select a file to inspect
         </p>
         <p className="mt-2 max-w-xs text-xs leading-relaxed text-[#6B655D] dark:text-[#A39B8E]">
-          Click any extracted image, video, audio track, PDF, or text file to preview it directly
-          in the browser.
+          Click any extracted image, video, audio track, PDF, or text file to preview it side by
+          side, or double-click to open the full Lightbox.
         </p>
       </div>
     );
   }
+
+  const enhanceable = canEnhanceWorkspaceImage(file);
+  const isEnhanced = Boolean(file.originalData && file.enhancedPreset);
 
   const handleCopyText = async () => {
     try {
@@ -90,15 +128,24 @@ export function MediaPreviewer({
   return (
     <aside
       aria-label="File preview panel"
-      className="flex flex-col rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] overflow-hidden"
+      data-testid="media-previewer"
+      className="flex flex-col rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] overflow-hidden shadow-xs"
     >
       {/* Header */}
-      <div className="flex items-start justify-between gap-3 border-b border-[#E5DFD3] dark:border-[#2C2924] px-4 py-3.5">
+      <div className="flex items-start justify-between gap-2 border-b border-[#E5DFD3] dark:border-[#2C2924] px-4 py-3">
         <div className="min-w-0">
-          <h3 className="truncate text-sm font-semibold text-[#181715] dark:text-[#F4F0E8]">
-            {file.name}
-          </h3>
-          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[#6B655D] dark:text-[#A39B8E] font-mono tabular-nums">
+          <div className="flex items-center gap-1.5">
+            <h3 className="truncate text-sm font-semibold text-[#181715] dark:text-[#F4F0E8]">
+              {file.name}
+            </h3>
+            {isEnhanced && (
+              <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono uppercase bg-[#F3EFE6] dark:bg-[#2A241A] text-[#8C6B32] dark:text-[#C29B57] shrink-0">
+                <Sparkles className="h-2.5 w-2.5" />
+                Enhanced
+              </span>
+            )}
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#6B655D] dark:text-[#A39B8E] font-mono tabular-nums">
             <span>{(file.extension || 'file').toUpperCase()}</span>
             <span aria-hidden="true">·</span>
             <span>{formatBytes(file.size)}</span>
@@ -112,32 +159,87 @@ export function MediaPreviewer({
             )}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close preview"
-          className="rounded-lg p-1.5 text-[#6B655D] dark:text-[#A39B8E] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] transition-colors shrink-0"
-        >
-          <X className="h-4 w-4" />
-        </button>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => onOpenLightbox(file)}
+            aria-label="Open Lightbox popup"
+            title="Expand in Lightbox popup"
+            className="inline-flex items-center gap-1 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] px-2 py-1 text-[11px] font-medium text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] transition-colors"
+          >
+            <Expand className="h-3 w-3" />
+            Lightbox
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close preview"
+            className="rounded-lg p-1.5 text-[#6B655D] dark:text-[#A39B8E] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] transition-colors"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Preview Stage */}
-      <div className="flex-1 bg-[#F5F1E9] dark:bg-[#141311] p-4 min-h-[260px] max-h-[500px] overflow-auto flex items-center justify-center">
+      <div className="relative bg-[#F5F1E9] dark:bg-[#141311] p-3.5 min-h-[240px] max-h-[360px] overflow-auto flex items-center justify-center">
         {file.category === 'image' && file.blobUrl && (
-          <div className="relative w-full h-full flex items-center justify-center">
-            <img
-              src={file.blobUrl}
-              alt={file.name}
-              onLoad={(e) => {
-                const target = e.currentTarget;
-                setImageDims({ w: target.naturalWidth, h: target.naturalHeight });
-              }}
-              className={`rounded-lg shadow-xs transition-transform ${
-                zoomed ? 'max-w-none cursor-zoom-out' : 'max-h-[380px] max-w-full object-contain cursor-zoom-in'
-              }`}
-              onClick={() => setZoomed((z) => !z)}
-            />
+          <div className="relative w-full flex items-center justify-center">
+            {compareActive && originalPreviewUrl ? (
+              <div className="relative inline-block max-w-full overflow-hidden rounded-lg shadow-xs select-none">
+                <img
+                  src={file.blobUrl}
+                  alt={`${file.name} enhanced`}
+                  className="max-h-[320px] max-w-full object-contain block"
+                />
+                <div
+                  className="absolute inset-0 overflow-hidden"
+                  style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
+                >
+                  <img
+                    src={originalPreviewUrl}
+                    alt={`${file.name} original`}
+                    className="max-h-[320px] max-w-full object-contain block"
+                  />
+                </div>
+                <div
+                  className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-[#C29B57] shadow"
+                  style={{ left: `${splitPercent}%` }}
+                />
+                <span className="pointer-events-none absolute top-2 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-mono text-white">
+                  Before
+                </span>
+                <span className="pointer-events-none absolute top-2 right-2 rounded bg-[#9E7B3E]/90 px-1.5 py-0.5 text-[10px] font-mono text-white">
+                  After
+                </span>
+                <input
+                  type="range"
+                  min={5}
+                  max={95}
+                  value={splitPercent}
+                  aria-label="Before and after comparison slider"
+                  onChange={(e) => setSplitPercent(Number(e.target.value))}
+                  className="absolute bottom-2 left-1/2 -translate-x-1/2 w-[78%] accent-[#C29B57] cursor-ew-resize"
+                />
+              </div>
+            ) : (
+              <img
+                src={file.blobUrl}
+                alt={file.name}
+                onLoad={(e) => {
+                  const target = e.currentTarget;
+                  setImageDims({ w: target.naturalWidth, h: target.naturalHeight });
+                }}
+                onDoubleClick={() => onOpenLightbox(file)}
+                className={`rounded-lg shadow-xs transition-transform ${
+                  zoomed
+                    ? 'max-w-none cursor-zoom-out'
+                    : 'max-h-[320px] max-w-full object-contain cursor-zoom-in'
+                }`}
+                onClick={() => setZoomed((z) => !z)}
+              />
+            )}
           </div>
         )}
 
@@ -148,7 +250,7 @@ export function MediaPreviewer({
                 key={file.id}
                 src={file.blobUrl}
                 controls
-                className="w-full max-h-[380px] rounded-lg bg-black"
+                className="w-full max-h-[320px] rounded-lg bg-black"
                 onError={() => setVideoError(true)}
               />
             ) : (
@@ -166,9 +268,9 @@ export function MediaPreviewer({
         )}
 
         {file.category === 'audio' && file.blobUrl && (
-          <div className="w-full max-w-md rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1E1C19] p-6 text-center">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#F3EFE6] dark:bg-[#2A2620] text-[#8C6B32] dark:text-[#C29B57]">
-              <Music className="h-6 w-6" aria-hidden="true" />
+          <div className="w-full max-w-md rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1E1C19] p-5 text-center">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-[#F3EFE6] dark:bg-[#2A2620] text-[#8C6B32] dark:text-[#C29B57]">
+              <Music className="h-5 w-5" aria-hidden="true" />
             </div>
             <p className="mt-3 text-sm font-medium text-[#181715] dark:text-[#F4F0E8] truncate">
               {file.name}
@@ -178,7 +280,7 @@ export function MediaPreviewer({
                 key={file.id}
                 src={file.blobUrl}
                 controls
-                className="mt-4 w-full"
+                className="mt-3 w-full"
                 onError={() => setAudioError(true)}
               />
             ) : (
@@ -194,12 +296,12 @@ export function MediaPreviewer({
             key={file.id}
             src={file.blobUrl}
             title={`PDF preview of ${file.name}`}
-            className="h-[380px] w-full rounded-lg border border-[#E5DFD3] dark:border-[#2C2924] bg-white"
+            className="h-[320px] w-full rounded-lg border border-[#E5DFD3] dark:border-[#2C2924] bg-white"
           />
         )}
 
         {file.category === 'text' && (
-          <div className="w-full h-full max-h-[380px] flex flex-col rounded-lg border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] overflow-hidden">
+          <div className="w-full h-full max-h-[320px] flex flex-col rounded-lg border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] overflow-hidden">
             <div className="flex items-center justify-between border-b border-[#E5DFD3] dark:border-[#2C2924] px-3 py-2 text-xs">
               <span className="inline-flex items-center gap-1.5 font-mono text-[#6B655D] dark:text-[#A39B8E]">
                 <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -225,7 +327,7 @@ export function MediaPreviewer({
                 </button>
               </div>
             </div>
-            <pre className="flex-1 overflow-auto p-3.5 text-xs font-mono leading-relaxed text-[#181715] dark:text-[#E7E1D6] whitespace-pre-wrap break-words">
+            <pre className="flex-1 overflow-auto p-3 text-xs font-mono leading-relaxed text-[#181715] dark:text-[#E7E1D6] whitespace-pre-wrap break-words">
               {textContent}
             </pre>
           </div>
@@ -244,26 +346,93 @@ export function MediaPreviewer({
         )}
       </div>
 
+      {/* Instant Local Auto-Enhance Controls for Images */}
+      {enhanceable && (
+        <div className="border-t border-[#E5DFD3] dark:border-[#2C2924] bg-[#FAF8F4]/80 dark:bg-[#181613] px-4 py-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#6B655D] dark:text-[#A39B8E]">
+              {enhancingBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9E7B3E]" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 text-[#8C6B32] dark:text-[#C29B57]" />
+              )}
+              Photo Enhance
+            </span>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isEnhanced && originalPreviewUrl && (
+                <button
+                  type="button"
+                  onClick={() => setCompareActive((c) => !c)}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium border whitespace-nowrap shrink-0 transition-colors ${
+                    compareActive
+                      ? 'border-[#9E7B3E] bg-[#9E7B3E] text-white'
+                      : 'border-[#D8D0C2] dark:border-[#34302A] text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F]'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3 w-3" />
+                  {compareActive ? 'Done' : 'Before / After'}
+                </button>
+              )}
+              {isEnhanced && (
+                <button
+                  type="button"
+                  onClick={() => onRevertImage(file)}
+                  disabled={enhancingBusy}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8] whitespace-nowrap shrink-0 disabled:opacity-40"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Revert
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1.5">
+            {ENHANCE_PRESETS.map((preset) => {
+              const active = file.enhancedPreset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={enhancingBusy}
+                  title={preset.description}
+                  onClick={() => onEnhanceImage(file, preset.id)}
+                  className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium transition-colors truncate disabled:opacity-50 ${
+                    active
+                      ? 'border-[#9E7B3E] dark:border-[#C29B57] bg-[#F3EFE6] dark:bg-[#2A241A] text-[#7E602D] dark:text-[#D9B675]'
+                      : 'border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#1E1C19] text-[#181715] dark:text-[#F4F0E8] hover:border-[#C8BEA9]'
+                  }`}
+                >
+                  {preset.label.split(' ')[0]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Footer Actions */}
-      <div className="border-t border-[#E5DFD3] dark:border-[#2C2924] px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+      <div className="border-t border-[#E5DFD3] dark:border-[#2C2924] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
           {file.category === 'image' && (
             <>
               <button
                 type="button"
                 onClick={() => setZoomed((z) => !z)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] text-xs font-medium text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] transition-colors"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] text-xs font-medium text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6] dark:hover:bg-[#27241F] transition-colors whitespace-nowrap shrink-0"
               >
                 {zoomed ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
                 {zoomed ? 'Fit' : '100%'}
               </button>
               <button
                 type="button"
+                aria-label="Add image to slideshow"
                 onClick={() => onAddToSlideshow(file)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
               >
                 <ImagePlus className="h-3.5 w-3.5" />
-                Add to Slideshow
+                Slideshow
               </button>
             </>
           )}
@@ -271,10 +440,10 @@ export function MediaPreviewer({
             <button
               type="button"
               onClick={() => onUseAsAudio(file)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
             >
               <Music className="h-3.5 w-3.5" />
-              Use as Slideshow Music
+              Use as Music
             </button>
           )}
         </div>
@@ -282,7 +451,7 @@ export function MediaPreviewer({
         <button
           type="button"
           onClick={() => onDownload(file)}
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#181715] dark:bg-[#F4F0E8] text-[#FAF8F4] dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#181715] dark:bg-[#F4F0E8] text-[#FAF8F4] dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
         >
           <Download className="h-3.5 w-3.5" />
           Download
