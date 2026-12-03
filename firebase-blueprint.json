@@ -75,7 +75,7 @@
         },
         "chunkCount": {
           "type": "integer",
-          "description": "Number of chunks belonging to activeRevision (0 to 40)."
+          "description": "Number of chunks belonging to activeRevision (0 to 150)."
         },
         "totalCipherBytes": {
           "type": "integer",
@@ -90,7 +90,7 @@
         },
         "pendingChunkCount": {
           "type": "integer",
-          "description": "Expected chunk count for pendingRevision (0 to 40)."
+          "description": "Expected chunk count for pendingRevision (0 to 150)."
         },
         "pendingBatchTokenHash": {
           "type": "string",
@@ -185,13 +185,13 @@
         },
         "index": {
           "type": "integer",
-          "description": "Zero-based slice index (0 to 39)."
+          "description": "Zero-based slice index (0 to 149)."
         },
         "dataB64": {
           "type": "string",
           "description": "Base64-encoded AES-256-GCM ciphertext bytes for this slice.",
           "minLength": 1,
-          "maxLength": 620000
+          "maxLength": 960000
         },
         "batchToken": {
           "type": "string",

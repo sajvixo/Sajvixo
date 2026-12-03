@@ -31,7 +31,8 @@ import {
   type VaultWorkspaceSnapshot,
 } from './cryptoVault';
 
-const CHUNKS_PER_BATCH = 8;
+const CHUNKS_PER_BATCH = 6;
+export const COMPACT_HEAVY_FILE_BYTES = 15 * 1024 * 1024;
 
 export interface CloudVaultProgress {
   phase: 'packing' | 'encrypting' | 'uploading' | 'downloading' | 'decrypting' | 'finalizing';
@@ -108,11 +109,10 @@ export function buildVaultSnapshotFromState(params: {
   summaryMeta: VaultSummaryMeta;
   skippedHeavyFiles: number;
 } {
-  const HEAVY_THRESHOLD = 3 * 1024 * 1024;
   let skippedHeavyFiles = 0;
 
   const eligibleFiles = params.files.filter((f) => {
-    if (params.compactMode && f.category !== 'image' && f.size > HEAVY_THRESHOLD) {
+    if (params.compactMode && f.category !== 'image' && f.size > COMPACT_HEAVY_FILE_BYTES) {
       skippedHeavyFiles += 1;
       return false;
     }
@@ -121,7 +121,7 @@ export function buildVaultSnapshotFromState(params: {
 
   const includedAudio =
     params.audioTrack?.data &&
-    (!params.compactMode || params.audioTrack.size <= HEAVY_THRESHOLD)
+    (!params.compactMode || params.audioTrack.size <= COMPACT_HEAVY_FILE_BYTES)
       ? {
           name: params.audioTrack.name,
           mimeType: params.audioTrack.mimeType,
@@ -230,7 +230,7 @@ export async function saveWorkspaceToCloudVault(params: {
     encrypted.chunksB64.length > MAX_VAULT_CHUNKS
   ) {
     throw new Error(
-      `Packed encrypted size is ${(encrypted.totalCipherBytes / (1024 * 1024)).toFixed(1)} MB, which exceeds the ${(MAX_VAULT_CIPHER_BYTES / (1024 * 1024)).toFixed(0)} MB Cloud Vault limit. Enable Compact Mode or remove heavy video files before saving.`
+      `Packed encrypted size is ${(encrypted.totalCipherBytes / (1024 * 1024)).toFixed(1)} MB, which exceeds the ${(MAX_VAULT_CIPHER_BYTES / (1024 * 1024)).toFixed(0)} MB Cloud Vault limit. Enable Compact Mode or remove oversized media files before saving.`
     );
   }
 
@@ -456,7 +456,7 @@ export async function loadWorkspaceFromCloudVault(params: {
   }
 
   const chunksB64: string[] = new Array(header.chunkCount);
-  const DOWNLOAD_PARALLEL = 6;
+  const DOWNLOAD_PARALLEL = 8;
 
   for (let start = 0; start < header.chunkCount; start += DOWNLOAD_PARALLEL) {
     const end = Math.min(start + DOWNLOAD_PARALLEL, header.chunkCount);

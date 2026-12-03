@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CHUNK_RAW_BYTES,
   decryptVaultMeta,
   decryptVaultPayload,
   deriveVaultId,
   deriveWriteProof,
   encryptVaultPayload,
   generateStrongVaultKey,
+  MAX_VAULT_CHUNKS,
+  MAX_VAULT_CIPHER_BYTES,
   normalizeVaultUsername,
   reassembleChunksToCiphertext,
   splitCiphertextIntoChunks,
@@ -140,3 +143,13 @@ test('splitCiphertextIntoChunks and reassembleChunksToCiphertext round-trip acro
   const reassembled = reassembleChunksToCiphertext(chunks);
   assert.deepEqual(reassembled, bytes);
 });
+
+test('expanded vault capacity supports 100+ MB within Firestore per-chunk document bounds', () => {
+  assert.equal(CHUNK_RAW_BYTES, 700_000);
+  assert.equal(MAX_VAULT_CHUNKS, 150);
+  assert.equal(MAX_VAULT_CIPHER_BYTES, 105_000_000);
+  const maxChunkBytes = new Uint8Array(CHUNK_RAW_BYTES).fill(0x5a);
+  const [b64] = splitCiphertextIntoChunks(maxChunkBytes);
+  assert.ok(b64.length <= 960_000, `Expected base64 chunk <= 960000 chars, got ${b64.length}`);
+});
+

@@ -1000,7 +1000,7 @@ export default function App() {
         }
         const skippedNote =
           result.skippedHeavyFiles > 0
-            ? ` (${result.skippedHeavyFiles} heavy non-image file(s) >3 MB omitted in compact mode)`
+            ? ` (${result.skippedHeavyFiles} heavy non-image file(s) >15 MB omitted in compact mode)`
             : '';
         setStatusMessage(
           `Saved encrypted Cloud Vault "@${result.normalizedUsername}" persistently (${result.chunkCount} slices)${skippedNote}.`

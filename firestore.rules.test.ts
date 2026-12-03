@@ -32,3 +32,12 @@ test('rules enforce server timestamps, strict key allowlists, and master-gate ch
   assert.match(rulesSource, /isChunkAuthorizedByVault/);
   assert.match(rulesSource, /affectedKeys\(\)\.hasOnly/);
 });
+
+test('rules allow expanded 150-chunk (100+ MB) capacity with strict per-doc size bounds', () => {
+  assert.match(rulesSource, /\[0-9\]\{1,3\}/);
+  assert.match(rulesSource, /data\.chunkCount <= 150/);
+  assert.match(rulesSource, /data\.index < 150/);
+  assert.match(rulesSource, /data\.dataB64\.size\(\) <= 960000/);
+  assert.match(rulesSource, /data\.totalCipherBytes <= 105000000/);
+});
+

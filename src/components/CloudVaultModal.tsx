@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import type { SlideItem, WorkspaceFile } from '../types/workspace';
 import { formatBytes } from '../utils/archiveSecurity';
-import type { CloudVaultProgress } from '../utils/cloudVault';
+import { COMPACT_HEAVY_FILE_BYTES, type CloudVaultProgress } from '../utils/cloudVault';
 import {
   generateStrongVaultKey,
   MAX_VAULT_CIPHER_BYTES,
@@ -83,7 +83,7 @@ export function CloudVaultModal({
   const compactEstimatedBytes = useMemo(
     () =>
       files
-        .filter((f) => f.category === 'image' || f.size <= 3 * 1024 * 1024)
+        .filter((f) => f.category === 'image' || f.size <= COMPACT_HEAVY_FILE_BYTES)
         .reduce((sum, f) => sum + f.data.byteLength, 0),
     [files]
   );
@@ -102,7 +102,7 @@ export function CloudVaultModal({
     if (linkedUsername && !username) {
       setUsername(linkedUsername);
     }
-    if (rawTotalBytes > 10 * 1024 * 1024) {
+    if (rawTotalBytes > MAX_VAULT_CIPHER_BYTES * 0.75) {
       setCompactMode(true);
     }
   }, [open, initialTab, linkedUsername, rawTotalBytes, username]);
@@ -480,7 +480,9 @@ export function CloudVaultModal({
               />
               <span className="text-[#6B655D] dark:text-[#A39B8E] leading-relaxed">
                 <strong className="text-[#181715] dark:text-[#F4F0E8]">Compact Cloud Mode</strong>{' '}
-                — skips unenhanced pixel backups &amp; media files over 3 MB so larger workspaces fit inside the 15 MB cloud limit.
+                — skips unenhanced pixel backups &amp; media files over{' '}
+                {Math.round(COMPACT_HEAVY_FILE_BYTES / (1024 * 1024))} MB so larger workspaces fit
+                inside the {formatBytes(MAX_VAULT_CIPHER_BYTES)} cloud limit.
               </span>
             </label>
 

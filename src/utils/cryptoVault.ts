@@ -7,9 +7,9 @@ import type {
   SlideTransition,
 } from '../types/workspace';
 
-export const CHUNK_RAW_BYTES = 400_000;
-export const MAX_VAULT_CHUNKS = 40;
-export const MAX_VAULT_CIPHER_BYTES = CHUNK_RAW_BYTES * MAX_VAULT_CHUNKS; // 16 MB ciphertext (~15.2 MiB)
+export const CHUNK_RAW_BYTES = 700_000;
+export const MAX_VAULT_CHUNKS = 150;
+export const MAX_VAULT_CIPHER_BYTES = CHUNK_RAW_BYTES * MAX_VAULT_CHUNKS; // 105 MB ciphertext (~100.1 MiB)
 export const PBKDF2_ITERATIONS = 250_000;
 
 const ENVELOPE_MAGIC = [0x53, 0x56, 0x58, 0x31] as const; // "SVX1"
@@ -301,7 +301,8 @@ export function packWorkspaceEnvelope(snapshot: VaultWorkspaceSnapshot): Uint8Ar
     envelope.set(snapshot.studio.audio.data, offset);
   }
 
-  return zlibSync(envelope, { level: 6 });
+  const compressionLevel = envelope.byteLength > 8 * 1024 * 1024 ? 1 : 6;
+  return zlibSync(envelope, { level: compressionLevel });
 }
 
 export function unpackWorkspaceEnvelope(compressedBytes: Uint8Array): VaultWorkspaceSnapshot {
