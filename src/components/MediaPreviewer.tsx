@@ -26,6 +26,7 @@ interface MediaPreviewerProps {
   enhancingBusy?: boolean;
   onClose: () => void;
   onOpenLightbox: (file: WorkspaceFile) => void;
+  onRequestOriginal?: (fileId: string) => void;
   onDownload: (file: WorkspaceFile) => void;
   onEnhanceImage: (file: WorkspaceFile, preset: EnhancePreset) => void;
   onRevertImage: (file: WorkspaceFile) => void;
@@ -38,6 +39,7 @@ export function MediaPreviewer({
   enhancingBusy = false,
   onClose,
   onOpenLightbox,
+  onRequestOriginal,
   onDownload,
   onEnhanceImage,
   onRevertImage,
@@ -75,8 +77,18 @@ export function MediaPreviewer({
     };
   }, [originalPreviewUrl]);
 
+  // Load backup original pixels from IndexedDB only when user enables Before/After comparison
+  useEffect(() => {
+    if (compareActive && file && file.hasOriginal && !file.originalData) {
+      onRequestOriginal?.(file.id);
+    }
+  }, [compareActive, file, onRequestOriginal]);
+
   const textContent = useMemo(() => {
     if (!file || file.category !== 'text') return '';
+    if (file.dataLoaded === false && file.data.byteLength === 0 && file.size > 0) {
+      return 'Loading text file from offline storage…';
+    }
     try {
       const slice = file.data.subarray(0, 400_000);
       const raw = new TextDecoder('utf-8', { fatal: false }).decode(slice);
@@ -111,7 +123,8 @@ export function MediaPreviewer({
   }
 
   const enhanceable = canEnhanceWorkspaceImage(file);
-  const isEnhanced = Boolean(file.originalData && file.enhancedPreset);
+  const isEnhanced = Boolean(file.enhancedPreset && (file.hasOriginal || file.originalData));
+  const isHydrating = file.dataLoaded === false && !file.blobUrl;
 
   const handleCopyText = async () => {
     try {
@@ -182,9 +195,9 @@ export function MediaPreviewer({
 
       {/* Preview Stage */}
       <div className="relative bg-[#F5F1E9] dark:bg-[#141311] p-3.5 min-h-[240px] max-h-[360px] overflow-auto flex items-center justify-center">
-        {file.category === 'image' && file.blobUrl && (
+        {file.category === 'image' && (file.blobUrl || file.thumbnailUrl) && (
           <div className="relative w-full flex items-center justify-center">
-            {compareActive && originalPreviewUrl ? (
+            {compareActive && originalPreviewUrl && file.blobUrl ? (
               <div className="relative inline-block max-w-full overflow-hidden rounded-lg shadow-xs select-none">
                 <img
                   src={file.blobUrl}
@@ -223,9 +236,10 @@ export function MediaPreviewer({
               </div>
             ) : (
               <img
-                src={file.blobUrl}
+                src={file.blobUrl || file.thumbnailUrl}
                 alt={file.name}
                 onLoad={(e) => {
+                  if (!file.blobUrl) return;
                   const target = e.currentTarget;
                   setImageDims({ w: target.naturalWidth, h: target.naturalHeight });
                 }}
@@ -238,8 +252,25 @@ export function MediaPreviewer({
                 onClick={() => setZoomed((z) => !z)}
               />
             )}
+            {isHydrating && (
+              <span className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded bg-black/65 px-2 py-0.5 text-[10px] font-mono text-white">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Loading full size
+              </span>
+            )}
           </div>
         )}
+
+        {isHydrating &&
+          !(file.category === 'image' && file.thumbnailUrl) &&
+          file.category !== 'text' &&
+          file.category !== 'other' &&
+          file.category !== 'archive' && (
+            <div className="flex flex-col items-center justify-center gap-2 py-10 text-xs text-[#6B655D] dark:text-[#A39B8E]">
+              <Loader2 className="h-5 w-5 animate-spin text-[#9E7B3E] dark:text-[#C29B57]" />
+              <span>Loading from offline storage…</span>
+            </div>
+          )}
 
         {file.category === 'video' && file.blobUrl && (
           <div className="w-full">

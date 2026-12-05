@@ -145,8 +145,8 @@ export function CloudVaultModal({
     for (const f of files) {
       const key = getRootFolderForFile(f);
       const existing = map.get(key);
-      const dataLen = f.data.byteLength;
-      const origLen = f.originalData?.byteLength ?? 0;
+      const dataLen = f.data.byteLength > 0 ? f.data.byteLength : f.size;
+      const origLen = f.originalData?.byteLength ?? (f.hasOriginal ? f.originalSize ?? 0 : 0);
       let size = dataLen + origLen;
       if (storageMode === 'compact') {
         size = dataLen;
@@ -202,7 +202,7 @@ export function CloudVaultModal({
     for (const f of scopedFiles) {
       if (f.category !== 'image' && f.size > COMPACT_HEAVY_FILE_BYTES) {
         count += 1;
-        bytes += f.data.byteLength;
+        bytes += f.data.byteLength > 0 ? f.data.byteLength : f.size;
       }
     }
     return { count, bytes };
@@ -230,8 +230,8 @@ export function CloudVaultModal({
     let optimizablePhotoCount = 0;
 
     for (const f of activeFiles) {
-      const dataLen = f.data.byteLength;
-      const origLen = f.originalData?.byteLength ?? 0;
+      const dataLen = f.data.byteLength > 0 ? f.data.byteLength : f.size;
+      const origLen = f.originalData?.byteLength ?? (f.hasOriginal ? f.originalSize ?? 0 : 0);
       originalTotal += dataLen + origLen;
       backupBytes += origLen;
       compactTotal += dataLen;
@@ -284,10 +284,16 @@ export function CloudVaultModal({
 
     // Smart initial mode suggestion so large enhanced workspaces don't upload 3x duplicate backups by default
     const fullRaw = files.reduce(
-      (sum, f) => sum + f.data.byteLength + (f.originalData?.byteLength ?? 0),
+      (sum, f) =>
+        sum +
+        (f.data.byteLength > 0 ? f.data.byteLength : f.size) +
+        (f.originalData?.byteLength ?? (f.hasOriginal ? f.originalSize ?? 0 : 0)),
       0
     );
-    const fullNoBackups = files.reduce((sum, f) => sum + f.data.byteLength, 0);
+    const fullNoBackups = files.reduce(
+      (sum, f) => sum + (f.data.byteLength > 0 ? f.data.byteLength : f.size),
+      0
+    );
     const backupOverhead = fullRaw - fullNoBackups;
     if (fullRaw > MAX_VAULT_CIPHER_BYTES) {
       setStorageMode(fullNoBackups <= MAX_VAULT_CIPHER_BYTES ? 'compact' : 'optimized');

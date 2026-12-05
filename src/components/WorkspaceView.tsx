@@ -47,6 +47,7 @@ import {
   formatBytes,
 } from '../utils/archiveSecurity';
 import { canEnhanceWorkspaceImage } from '../utils/imageEnhance';
+import type { OfflineIndexProgress } from '../utils/storage';
 import { LightboxModal } from './LightboxModal';
 import { LightTableView } from './LightTableView';
 import { MediaPreviewer } from './MediaPreviewer';
@@ -81,6 +82,12 @@ interface WorkspaceViewProps {
   onSendImagesToSlideshow: (files: WorkspaceFile[]) => void;
   onUseAudioInSlideshow: (file: WorkspaceFile) => void;
   linkedVaultUsername: string | null;
+  offlineIndexProgress?: OfflineIndexProgress | null;
+  onHydrateFile?: (
+    fileId: string,
+    options?: { includeOriginal?: boolean; pinGroup?: string }
+  ) => Promise<WorkspaceFile | null>;
+  onSetHydrationPins?: (group: string, ids: string[]) => void;
   onOpenCloudVault: (tab?: 'save' | 'unlock') => void;
   onOpenBeam?: () => void;
 }
@@ -126,6 +133,9 @@ export const WorkspaceView = memo(function WorkspaceView({
   onSendImagesToSlideshow,
   onUseAudioInSlideshow,
   linkedVaultUsername,
+  offlineIndexProgress = null,
+  onHydrateFile,
+  onSetHydrationPins,
   onOpenCloudVault,
   onOpenBeam,
 }: WorkspaceViewProps) {
@@ -214,11 +224,11 @@ export const WorkspaceView = memo(function WorkspaceView({
   );
 
   const selectedRevertable = useMemo(
-    () => selectedImages.filter((f) => Boolean(f.originalData)),
+    () => selectedImages.filter((f) => Boolean(f.hasOriginal || f.originalData)),
     [selectedImages]
   );
 
-  // Auto-select the first visible file so sticky preview is populated immediately
+  // Auto-select the first visible file so sticky preview is populated on desktop
   useEffect(() => {
     if (visibleFiles.length === 0) return;
     if (!activeFileId || !files.some((f) => f.id === activeFileId)) {
@@ -227,6 +237,36 @@ export const WorkspaceView = memo(function WorkspaceView({
       setActiveFileId(preferred.id);
     }
   }, [files, visibleFiles, activeFileId]);
+
+  // Hydrate ONLY the active preview/lightbox file on demand (and skip eager preview load on small phones until Lightbox opens)
+  useEffect(() => {
+    if (!onHydrateFile) return;
+    if (!activeFileId) {
+      onSetHydrationPins?.('preview', []);
+      return;
+    }
+    const isDesktopSidePreview =
+      typeof window !== 'undefined' &&
+      window.innerWidth >= 768 &&
+      prefs.viewMode !== 'light-table';
+    if (!lightboxOpen && !isDesktopSidePreview) {
+      onSetHydrationPins?.('preview', []);
+      return;
+    }
+    const target = files.find((f) => f.id === activeFileId);
+    if (!target) return;
+    if (target.dataLoaded === false || !target.blobUrl) {
+      void onHydrateFile(activeFileId, { pinGroup: 'preview' });
+    } else {
+      onSetHydrationPins?.('preview', [activeFileId]);
+    }
+  }, [activeFileId, lightboxOpen, prefs.viewMode, files, onHydrateFile, onSetHydrationPins]);
+
+  useEffect(() => {
+    return () => {
+      onSetHydrationPins?.('preview', []);
+    };
+  }, [onSetHydrationPins]);
 
   // Auto-expand root folders when new files arrive
   useEffect(() => {
@@ -619,8 +659,52 @@ export const WorkspaceView = memo(function WorkspaceView({
         </div>
       )}
 
+      {/* One-time low-RAM offline index migration banner */}
+      {offlineIndexProgress && (
+        <div
+          data-testid="offline-index-progress"
+          className="rounded-xl border border-[#D8D0C2] dark:border-[#34302A] bg-white dark:bg-[#1B1916] px-4 py-3 text-xs"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <span className="inline-flex items-center gap-2 font-medium text-[#181715] dark:text-[#F4F0E8]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9E7B3E] dark:text-[#C29B57]" />
+              Indexing saved offline library for fast startup (one-time)…
+            </span>
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="font-mono tabular-nums text-[#8C6B32] dark:text-[#C29B57]">
+                {offlineIndexProgress.indexed}/{offlineIndexProgress.total}
+              </span>
+              <button
+                type="button"
+                onClick={onClearWorkspaceRequest}
+                className="rounded-md border border-[#D8D0C2] dark:border-[#3A352E] px-2 py-0.5 text-[11px] font-medium text-[#6B655D] dark:text-[#A39B8E] hover:text-red-700 dark:hover:text-red-400 hover:border-red-300 dark:hover:border-red-800/60"
+              >
+                Clear Cache
+              </button>
+            </div>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#EFE9DD] dark:bg-[#2A2620]">
+            <div
+              className="h-full bg-[#9E7B3E] dark:bg-[#C29B57] transition-all duration-150"
+              style={{
+                width: `${
+                  offlineIndexProgress.total > 0
+                    ? Math.max(
+                        4,
+                        Math.round(
+                          (offlineIndexProgress.indexed / offlineIndexProgress.total) * 100
+                        )
+                      )
+                    : 10
+                }%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Empty State */}
-      {files.length === 0 && !progress && (
+      {files.length === 0 && !progress && !offlineIndexProgress && (
         <div className="rounded-2xl border-2 border-dashed border-[#D8D0C2] dark:border-[#34302A] bg-white/80 dark:bg-[#1B1916] px-6 py-16 text-center">
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#F3EFE6] dark:bg-[#26221C] text-[#8C6B32] dark:text-[#C29B57]">
             <Archive className="h-7 w-7" aria-hidden="true" />
@@ -1182,6 +1266,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                   setLightboxDepthMode(false);
                   setLightboxOpen(true);
                 }}
+                onRequestOriginal={(id) => {
+                  void onHydrateFile?.(id, { includeOriginal: true, pinGroup: 'preview' });
+                }}
                 onDownload={onDownloadSingle}
                 onEnhanceImage={(f, preset) => onEnhanceImages([f], preset)}
                 onRevertImage={(f) => onRevertImages([f])}
@@ -1227,6 +1314,9 @@ export const WorkspaceView = memo(function WorkspaceView({
           setLightboxDepthMode(false);
         }}
         onDownload={onDownloadSingle}
+        onRequestOriginal={(id) => {
+          void onHydrateFile?.(id, { includeOriginal: true, pinGroup: 'preview' });
+        }}
         onEnhanceImage={(f, preset) => onEnhanceImages([f], preset)}
         onRevertImage={(f) => onRevertImages([f])}
         onAddToSlideshow={(f) => onSendImagesToSlideshow([f])}

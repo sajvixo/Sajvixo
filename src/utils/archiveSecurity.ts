@@ -317,6 +317,13 @@ export function createSafePreviewBlob(
     const cleaned = sanitizeSvgMarkup(rawText);
     return new Blob([cleaned], { type: 'image/svg+xml;charset=utf-8' });
   }
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return new Blob([bytes.buffer], { type: safeMime });
+  }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return new Blob([copy.buffer], { type: safeMime });

@@ -67,6 +67,10 @@ interface SlideshowStudioProps {
   autosavedAt: number | null;
   workspaceImages: WorkspaceFile[];
   workspaceAudioFiles: WorkspaceFile[];
+  onHydrateFile?: (
+    fileId: string,
+    options?: { includeOriginal?: boolean; pinGroup?: string }
+  ) => Promise<WorkspaceFile | null>;
   onChangeTitle: (title: string) => void;
   onUpdateSlides: (slides: SlideItem[]) => void;
   onChangeAspectRatio: (ratio: AspectRatio) => void;
@@ -93,6 +97,7 @@ export function SlideshowStudio({
   autosavedAt,
   workspaceImages,
   workspaceAudioFiles,
+  onHydrateFile,
   onChangeTitle,
   onUpdateSlides,
   onChangeAspectRatio,
@@ -110,6 +115,19 @@ export function SlideshowStudio({
 }: SlideshowStudioProps) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+
+  // Hydrate only the currently displayed slide (and next slide while playing) on demand
+  useEffect(() => {
+    if (!onHydrateFile || slides.length === 0) return;
+    const active = slides[Math.min(activeIndex, slides.length - 1)];
+    if (active) {
+      void onHydrateFile(active.fileId, { pinGroup: 'studio' });
+    }
+    if (isPlaying && slides.length > 1) {
+      const nextSlide = slides[(activeIndex + 1) % slides.length];
+      if (nextSlide) void onHydrateFile(nextSlide.fileId);
+    }
+  }, [activeIndex, isPlaying, slides, onHydrateFile]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fitMode, setFitMode] = useState<'cover' | 'contain'>('cover');
   const [living3D, setLiving3D] = useState(false);
@@ -1342,10 +1360,12 @@ export function SlideshowStudio({
                   className="group rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#161412] p-2 text-left hover:border-[#9E7B3E]"
                 >
                   <div className="aspect-[4/3] overflow-hidden rounded-lg bg-[#EFE9DD] dark:bg-[#24211D]">
-                    {img.blobUrl && (
+                    {(img.thumbnailUrl || img.blobUrl) && (
                       <img
-                        src={img.blobUrl}
+                        src={img.thumbnailUrl || img.blobUrl}
                         alt={img.name}
+                        loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-cover group-hover:scale-[1.03] transition-transform"
                       />
                     )}

@@ -42,6 +42,7 @@ import {
   type VaultWorkspaceSnapshot,
 } from './cryptoVault';
 import { getImageProcessingConcurrency, optimizeImageForCloud } from './imageEnhance';
+import { loadWorkspaceFilePayload, resolveWorkspaceFileBytes } from './storage';
 import {
   createProgressThrottler,
   formatTransferStats,
@@ -406,13 +407,16 @@ export async function saveWorkspaceToCloudVault(params: {
         const f = eligibleFiles[idx];
         throwIfAborted(params.signal);
 
+        const rawBytes = await resolveWorkspaceFileBytes(f);
+        throwIfAborted(params.signal);
+
         if (f.category === 'image') {
-          const opt = await optimizeImageForCloud(f.data, f.mimeType, { signal: params.signal });
+          const opt = await optimizeImageForCloud(rawBytes, f.mimeType, { signal: params.signal });
           throwIfAborted(params.signal);
           processedImages += 1;
           if (opt.optimized) {
             optimizedImagesCount += 1;
-            savedOptimizationBytes += f.data.byteLength - opt.data.byteLength;
+            savedOptimizationBytes += rawBytes.byteLength - opt.data.byteLength;
           }
           const pct = 3 + Math.round((processedImages / Math.max(1, totalImages)) * 18);
           emitProgress({
@@ -449,15 +453,15 @@ export async function saveWorkspaceToCloudVault(params: {
               path: f.path,
               folderPath: f.folderPath,
               extension: f.extension,
-              size: f.data.byteLength,
+              size: rawBytes.byteLength,
               compressedSize: f.compressedSize,
               category: f.category,
               mimeType: f.mimeType,
               lastModified: f.lastModified,
-              dataByteLength: f.data.byteLength,
+              dataByteLength: rawBytes.byteLength,
               originalByteLength: 0,
             },
-            data: f.data,
+            data: rawBytes,
             originalData: undefined,
           };
         }
@@ -465,6 +469,58 @@ export async function saveWorkspaceToCloudVault(params: {
       params.signal
     );
 
+    preparedEntries = entries;
+  } else if (
+    eligibleFiles.some(
+      (f) =>
+        f.dataLoaded === false ||
+        (params.storageMode === 'original' && f.hasOriginal && !f.originalData)
+    )
+  ) {
+    const includeOriginals = params.storageMode === 'original';
+    const entries: VaultWorkspaceFileEntry[] = new Array(eligibleFiles.length);
+    for (let idx = 0; idx < eligibleFiles.length; idx++) {
+      throwIfAborted(params.signal);
+      const f = eligibleFiles[idx];
+      let dataBytes = f.data;
+      let origBytes = includeOriginals ? f.originalData : undefined;
+      if (f.dataLoaded === false || (includeOriginals && f.hasOriginal && !origBytes)) {
+        const loaded = await loadWorkspaceFilePayload(f.id, { includeOriginal: includeOriginals });
+        if (!loaded) {
+          throw new Error(`Offline data for "${f.name}" is missing from browser storage.`);
+        }
+        dataBytes = loaded.data;
+        origBytes = includeOriginals ? loaded.originalData : undefined;
+      }
+      entries[idx] = {
+        meta: {
+          id: f.id,
+          name: f.name,
+          path: f.path,
+          folderPath: f.folderPath,
+          extension: f.extension,
+          size: dataBytes.byteLength,
+          compressedSize: f.compressedSize,
+          category: f.category,
+          mimeType: f.mimeType,
+          lastModified: f.lastModified,
+          enhancedPreset: f.enhancedPreset,
+          originalSize: includeOriginals ? f.originalSize ?? origBytes?.byteLength : undefined,
+          dataByteLength: dataBytes.byteLength,
+          originalByteLength: origBytes ? origBytes.byteLength : 0,
+        },
+        data: dataBytes,
+        originalData: origBytes,
+      };
+      if (idx % 12 === 11) {
+        emitProgress({
+          phase: 'packing',
+          percent: 4 + Math.round(((idx + 1) / eligibleFiles.length) * 6),
+          detail: `Reading offline files ${idx + 1}/${eligibleFiles.length}...`,
+        });
+        await yieldToMainThread();
+      }
+    }
     preparedEntries = entries;
   }
 

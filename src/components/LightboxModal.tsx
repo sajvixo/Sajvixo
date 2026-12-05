@@ -27,6 +27,7 @@ interface LightboxModalProps {
   initialDepthMode?: boolean;
   onSelectFile: (fileId: string) => void;
   onClose: () => void;
+  onRequestOriginal?: (fileId: string) => void;
   onDownload: (file: WorkspaceFile) => void;
   onEnhanceImage: (file: WorkspaceFile, preset: EnhancePreset) => void;
   onRevertImage: (file: WorkspaceFile) => void;
@@ -41,6 +42,7 @@ export function LightboxModal({
   initialDepthMode = false,
   onSelectFile,
   onClose,
+  onRequestOriginal,
   onDownload,
   onEnhanceImage,
   onRevertImage,
@@ -99,8 +101,17 @@ export function LightboxModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [file, files, currentIdx, onClose, onSelectFile]);
 
+  useEffect(() => {
+    if (compareActive && file && file.hasOriginal && !file.originalData) {
+      onRequestOriginal?.(file.id);
+    }
+  }, [compareActive, file, onRequestOriginal]);
+
   const textContent = useMemo(() => {
     if (!file || file.category !== 'text') return '';
+    if (file.dataLoaded === false && file.data.byteLength === 0 && file.size > 0) {
+      return 'Loading text file from offline storage…';
+    }
     try {
       return new TextDecoder('utf-8', { fatal: false }).decode(
         file.data.subarray(0, 400_000)
@@ -113,7 +124,8 @@ export function LightboxModal({
   if (!file) return null;
 
   const enhanceable = canEnhanceWorkspaceImage(file);
-  const isEnhanced = Boolean(file.originalData && file.enhancedPreset);
+  const isEnhanced = Boolean(file.enhancedPreset && (file.hasOriginal || file.originalData));
+  const isHydrating = file.dataLoaded === false && !file.blobUrl;
 
   return (
     <div
@@ -216,11 +228,11 @@ export function LightboxModal({
           </button>
         )}
 
-        {file.category === 'image' && file.blobUrl && (
+        {file.category === 'image' && (file.blobUrl || file.thumbnailUrl) && (
           <div className="relative flex items-center justify-center max-h-full max-w-full">
-            {depthMode ? (
+            {depthMode && file.blobUrl ? (
               <DepthParallaxCanvas src={file.blobUrl} alt={file.name} />
-            ) : compareActive && originalPreviewUrl ? (
+            ) : compareActive && originalPreviewUrl && file.blobUrl ? (
               <div className="relative inline-block overflow-hidden rounded-xl border border-white/15 shadow-2xl select-none">
                 <img
                   src={file.blobUrl}
@@ -259,7 +271,7 @@ export function LightboxModal({
               </div>
             ) : (
               <img
-                src={file.blobUrl}
+                src={file.blobUrl || file.thumbnailUrl}
                 alt={file.name}
                 onClick={() => setZoomed((z) => !z)}
                 className={`rounded-xl shadow-2xl ${
@@ -269,8 +281,25 @@ export function LightboxModal({
                 }`}
               />
             )}
+            {isHydrating && (
+              <span className="pointer-events-none absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded bg-black/75 px-2.5 py-1 text-xs font-mono text-white">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#C29B57]" />
+                Loading full resolution…
+              </span>
+            )}
           </div>
         )}
+
+        {isHydrating &&
+          !(file.category === 'image' && file.thumbnailUrl) &&
+          file.category !== 'text' &&
+          file.category !== 'other' &&
+          file.category !== 'archive' && (
+            <div className="flex flex-col items-center justify-center gap-3 text-sm text-[#EDE7DB]">
+              <Loader2 className="h-6 w-6 animate-spin text-[#C29B57]" />
+              <span>Loading from offline storage…</span>
+            </div>
+          )}
 
         {file.category === 'video' && file.blobUrl && (
           <video

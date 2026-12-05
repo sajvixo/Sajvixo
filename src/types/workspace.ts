@@ -47,6 +47,9 @@ export interface WorkspaceFile {
   luminance?: number;
   originalData?: Uint8Array;
   originalSize?: number;
+  hasOriginal?: boolean;
+  /** False when this entry is a metadata+thumbnail stub whose binary payload resides in IndexedDB. */
+  dataLoaded?: boolean;
   enhancedPreset?: EnhancePreset;
 }
 

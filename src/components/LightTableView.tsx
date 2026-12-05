@@ -64,7 +64,7 @@ export function LightTableView({
   onSendToSlideshow,
 }: LightTableViewProps) {
   const imageFiles = useMemo(
-    () => files.filter((f) => f.category === 'image' && Boolean(f.blobUrl)),
+    () => files.filter((f) => f.category === 'image' && Boolean(f.thumbnailUrl || f.blobUrl)),
     [files]
   );
 
@@ -370,7 +370,8 @@ export function LightTableView({
       const imageUrlsById = new Map<string, string>();
       const namesById = new Map<string, string>();
       for (const f of imageFiles) {
-        if (f.blobUrl) imageUrlsById.set(f.id, f.blobUrl);
+        const src = f.blobUrl || f.thumbnailUrl;
+        if (src) imageUrlsById.set(f.id, src);
         namesById.set(f.id, f.name);
       }
 
@@ -825,7 +826,11 @@ export function LightTableView({
 
                 <div className="overflow-hidden rounded-[2px] bg-[#EAE3D5] dark:bg-[#191714]">
                   <img
-                    src={isPlaying ? file.blobUrl : file.thumbnailUrl || file.blobUrl}
+                    src={
+                      isPlaying
+                        ? file.blobUrl || file.thumbnailUrl
+                        : file.thumbnailUrl || file.blobUrl
+                    }
                     alt={file.name}
                     draggable={false}
                     loading="lazy"

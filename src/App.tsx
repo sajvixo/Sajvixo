@@ -43,6 +43,12 @@ import {
 import { computeTotalSlideshowDuration } from './utils/magicArrange';
 import { createSampleCreativeZip } from './utils/sampleArchive';
 import {
+  getHydrationBudget,
+  type HydratedCacheEntry,
+  HydrationLruCache,
+} from './utils/fileHydration';
+import {
+  dehydrateWorkspaceFile,
   deleteWorkspaceFiles,
   estimateLocalStorageUsage,
   loadMetaValue,
@@ -50,14 +56,19 @@ import {
   loadRecentArchives,
   loadSavedSlideshows,
   loadThemeSync,
-  loadWorkspaceFiles,
+  loadWorkspaceFileIndex,
+  loadWorkspaceFilePayload,
+  type OfflineIndexProgress,
   PersistedStudioState,
+  resolveWorkspaceFileBytes,
   saveMetaValue,
   savePreferencesSync,
   saveRecentArchives,
   saveSavedSlideshows,
   saveThemeSync,
   saveWorkspaceFiles,
+  saveWorkspaceFileThumbnail,
+  updateWorkspaceFileMeta,
   upsertWorkspaceFiles,
 } from './utils/storage';
 import { applySlideshowTemplate, getSlideshowTemplate } from './utils/templates';
@@ -137,6 +148,7 @@ export default function App() {
   const [musicVolume, setMusicVolume] = useState(0.8);
   const [autosavedAt, setAutosavedAt] = useState<number | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [offlineIndexProgress, setOfflineIndexProgress] = useState<OfflineIndexProgress | null>(null);
 
   const [confirmState, setConfirmState] = useState<ConfirmState>(null);
 
@@ -157,12 +169,224 @@ export default function App() {
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const zipAbortRef = useRef<AbortController | null>(null);
   const cloudAbortRef = useRef<AbortController | null>(null);
+  const indexAbortRef = useRef<AbortController | null>(null);
+  const lruRef = useRef<HydrationLruCache | null>(null);
+  if (!lruRef.current) {
+    lruRef.current = new HydrationLruCache(getHydrationBudget());
+  }
+  const persistedIdsRef = useRef<Set<string>>(new Set());
+  const inflightHydrateRef = useRef<Map<string, Promise<WorkspaceFile | null>>>(new Map());
+  const skipFirstStudioSaveRef = useRef(true);
   const filesRef = useRef<WorkspaceFile[]>([]);
   filesRef.current = files;
   const foldersRef = useRef<string[]>([]);
   foldersRef.current = explicitFolders;
   const prefsRef = useRef<WorkspacePreferences>(prefs);
   prefsRef.current = prefs;
+
+  const applyLruEvictions = useCallback((evicted: HydratedCacheEntry[]) => {
+    const safeIds = new Set(
+      evicted.map((e) => e.id).filter((id) => persistedIdsRef.current.has(id))
+    );
+    if (safeIds.size === 0) return;
+
+    const fallbackThumbById = new Map<string, string>();
+    for (const f of filesRef.current) {
+      if (safeIds.has(f.id) && f.thumbnailUrl) {
+        fallbackThumbById.set(f.id, f.thumbnailUrl);
+      }
+    }
+
+    setFiles((prev) => {
+      let mutated = false;
+      const next = prev.map((f) => {
+        if (!safeIds.has(f.id)) return f;
+        if (f.dataLoaded === false && !f.blobUrl && !f.originalData) return f;
+        mutated = true;
+        if (f.blobUrl && f.blobUrl !== f.thumbnailUrl) {
+          URL.revokeObjectURL(f.blobUrl);
+        }
+        return dehydrateWorkspaceFile(f);
+      });
+      return mutated ? next : prev;
+    });
+
+    setSlides((prev) => {
+      let mutated = false;
+      const next = prev.map((s) => {
+        if (!safeIds.has(s.fileId)) return s;
+        const thumb = fallbackThumbById.get(s.fileId) ?? s.thumbnailUrl ?? '';
+        if (s.url === thumb) return s;
+        mutated = true;
+        return { ...s, url: thumb };
+      });
+      return mutated ? next : prev;
+    });
+  }, []);
+
+  const registerPersistedAndTrimRam = useCallback(
+    (savedFiles: WorkspaceFile[]) => {
+      const lru = lruRef.current!;
+      const allEvicted: HydratedCacheEntry[] = [];
+      for (const f of savedFiles) {
+        persistedIdsRef.current.add(f.id);
+        if (f.dataLoaded !== false && (f.data.byteLength > 0 || Boolean(f.blobUrl))) {
+          const weight = f.data.byteLength + (f.originalData?.byteLength ?? 0);
+          allEvicted.push(
+            ...lru.put({
+              id: f.id,
+              bytes: weight,
+              hasOriginal: Boolean(f.originalData),
+              blobUrl: f.blobUrl,
+            })
+          );
+        }
+      }
+      if (allEvicted.length > 0) {
+        applyLruEvictions(allEvicted);
+      }
+    },
+    [applyLruEvictions]
+  );
+
+  const setHydrationPins = useCallback(
+    (group: string, ids: string[]) => {
+      const lru = lruRef.current!;
+      lru.setPinned(group, ids);
+      const evicted = lru.evictIfNeeded();
+      if (evicted.length > 0) {
+        applyLruEvictions(evicted);
+      }
+    },
+    [applyLruEvictions]
+  );
+
+  const ensureFileHydrated = useCallback(
+    async (
+      fileId: string,
+      options?: { includeOriginal?: boolean; pinGroup?: string }
+    ): Promise<WorkspaceFile | null> => {
+      const lru = lruRef.current!;
+      if (options?.pinGroup) {
+        lru.setPinned(options.pinGroup, [fileId]);
+      }
+
+      const current = filesRef.current.find((f) => f.id === fileId);
+      if (!current) return null;
+
+      const needsOriginal = Boolean(
+        options?.includeOriginal && current.hasOriginal && !current.originalData
+      );
+      if (current.dataLoaded !== false && current.blobUrl && !needsOriginal) {
+        lru.touch(fileId);
+        return current;
+      }
+
+      const inflightKey = `${fileId}:${needsOriginal ? 'orig' : 'main'}`;
+      const existingPromise = inflightHydrateRef.current.get(inflightKey);
+      if (existingPromise) return existingPromise;
+
+      const loadPromise = (async (): Promise<WorkspaceFile | null> => {
+        const payload = await loadWorkspaceFilePayload(fileId, {
+          includeOriginal: Boolean(options?.includeOriginal),
+        });
+        if (!payload) return null;
+
+        const latest = filesRef.current.find((f) => f.id === fileId);
+        if (!latest) return null;
+
+        const nextBlobUrl =
+          latest.blobUrl ||
+          URL.createObjectURL(
+            createSafePreviewBlob(payload.data, latest.name, latest.mimeType)
+          );
+        const nextOriginal = payload.originalData ?? latest.originalData;
+        const nextHasOriginal = Boolean(
+          payload.hasOriginal || latest.hasOriginal || nextOriginal
+        );
+
+        const hydratedFile: WorkspaceFile = {
+          ...latest,
+          data: payload.data,
+          blobUrl: nextBlobUrl,
+          originalData: nextOriginal,
+          originalSize: payload.originalSize ?? latest.originalSize,
+          hasOriginal: nextHasOriginal,
+          dataLoaded: true,
+        };
+
+        persistedIdsRef.current.add(fileId);
+
+        setFiles((prev) => prev.map((f) => (f.id === fileId ? hydratedFile : f)));
+        setSlides((prev) => {
+          let changed = false;
+          const next = prev.map((s) => {
+            if (s.fileId !== fileId || s.url === nextBlobUrl) return s;
+            changed = true;
+            return { ...s, url: nextBlobUrl };
+          });
+          return changed ? next : prev;
+        });
+
+        const weight = payload.data.byteLength + (nextOriginal?.byteLength ?? 0);
+        const evicted = lru.put({
+          id: fileId,
+          bytes: weight,
+          hasOriginal: Boolean(nextOriginal),
+          blobUrl: nextBlobUrl,
+        });
+        if (evicted.length > 0) {
+          applyLruEvictions(evicted);
+        }
+
+        // Backfill a tiny 320px thumbnail once for legacy images that lack one
+        if (
+          latest.category === 'image' &&
+          !latest.thumbnailUrl &&
+          payload.data.byteLength > 0 &&
+          payload.data.byteLength <= 30 * 1024 * 1024
+        ) {
+          void generateImageThumbnail(payload.data, latest.mimeType, {
+            maxEdge: 320,
+            quality: 0.78,
+          })
+            .then((thumb) => {
+              if (!thumb) return;
+              void saveWorkspaceFileThumbnail(fileId, thumb.data, thumb.mimeType, {
+                width: thumb.width,
+                height: thumb.height,
+                luminance: thumb.luminance,
+              });
+              setFiles((prev) =>
+                prev.map((f) =>
+                  f.id === fileId && !f.thumbnailUrl
+                    ? {
+                        ...f,
+                        thumbnailUrl: thumb.url,
+                        thumbnailMimeType: thumb.mimeType,
+                        width: f.width ?? thumb.width,
+                        height: f.height ?? thumb.height,
+                        luminance: f.luminance ?? thumb.luminance,
+                      }
+                    : f
+                )
+              );
+            })
+            .catch(() => {
+              // Non-fatal thumbnail backfill failure
+            });
+        }
+
+        return hydratedFile;
+      })().finally(() => {
+        inflightHydrateRef.current.delete(inflightKey);
+      });
+
+      inflightHydrateRef.current.set(inflightKey, loadPromise);
+      return loadPromise;
+    },
+    [applyLruEvictions]
+  );
 
   // Apply light/dark class on <html>
   useEffect(() => {
@@ -175,133 +399,194 @@ export default function App() {
     saveThemeSync(theme);
   }, [theme]);
 
-  // Hydrate workspace, recents, and studio state from IndexedDB on mount
+  // Hydrate lightweight metadata & thumbnails from IndexedDB (never reads gigabytes of binary blobs on boot)
   useEffect(() => {
     let cancelled = false;
-    (async () => {
-      const [storedFiles, storedFolders, storedRecents, storedShows, storedStudio] =
-        await Promise.all([
-          loadWorkspaceFiles(),
-          loadMetaValue<string[]>('explicitFolders'),
-          loadRecentArchives(),
-          loadSavedSlideshows(),
-          loadMetaValue<PersistedStudioState>('studioState'),
-        ]);
+    const controller = new AbortController();
+    indexAbortRef.current = controller;
+    const startedOnLanding = activeSection === 'landing';
 
-      if (cancelled) {
-        storedFiles.forEach((f) => {
-          if (f.blobUrl) URL.revokeObjectURL(f.blobUrl);
-          if (f.thumbnailUrl) URL.revokeObjectURL(f.thumbnailUrl);
-        });
-        return;
-      }
+    const timer = window.setTimeout(
+      () => {
+        (async () => {
+          const [storedFolders, storedRecents, storedShows, storedStudio] =
+            await Promise.all([
+              loadMetaValue<string[]>('explicitFolders'),
+              loadRecentArchives(),
+              loadSavedSlideshows(),
+              loadMetaValue<PersistedStudioState>('studioState'),
+            ]);
 
-      setFiles(storedFiles);
-      setExplicitFolders(storedFolders ?? []);
-      setRecentArchives(storedRecents);
-      setSavedSlideshows(storedShows);
+          if (cancelled || controller.signal.aborted) return;
 
-      if (storedStudio) {
-        if (storedStudio.title) setStudioTitle(storedStudio.title);
-        if (storedStudio.templateId) setStudioTemplateId(storedStudio.templateId);
-        if (storedStudio.aspectRatio) setAspectRatio(storedStudio.aspectRatio);
-        if (typeof storedStudio.musicVolume === 'number') {
-          setMusicVolume(storedStudio.musicVolume);
-        }
-        if (storedStudio.updatedAt) setAutosavedAt(storedStudio.updatedAt);
+          setExplicitFolders(storedFolders ?? []);
+          setRecentArchives(storedRecents);
+          setSavedSlideshows(storedShows);
 
-        const fileMap = new Map(storedFiles.map((f) => [f.id, f]));
-        const restoredSlides: SlideItem[] = [];
-        for (const meta of storedStudio.slides) {
-          const match = fileMap.get(meta.fileId);
-          if (match?.blobUrl) {
-            restoredSlides.push({
-              id: meta.id,
-              fileId: match.id,
-              name: match.name,
-              url: match.blobUrl,
-              thumbnailUrl: match.thumbnailUrl,
-              folderPath: match.folderPath,
-              duration: meta.duration,
-              transition: meta.transition,
-              caption: meta.caption,
-              width: meta.width ?? match.width,
-              height: meta.height ?? match.height,
-              luminance: meta.luminance ?? match.luminance,
-              capturedAt: match.capturedAt,
-              lastModified: match.lastModified,
-            });
+          if (storedStudio) {
+            if (storedStudio.title) setStudioTitle(storedStudio.title);
+            if (storedStudio.templateId) setStudioTemplateId(storedStudio.templateId);
+            if (storedStudio.aspectRatio) setAspectRatio(storedStudio.aspectRatio);
+            if (typeof storedStudio.musicVolume === 'number') {
+              setMusicVolume(storedStudio.musicVolume);
+            }
+            if (storedStudio.updatedAt) setAutosavedAt(storedStudio.updatedAt);
+
+            if (storedStudio.audioData && storedStudio.audioName) {
+              const audioBytes = new Uint8Array(storedStudio.audioData);
+              const mime = storedStudio.audioMimeType || 'audio/mpeg';
+              const url = URL.createObjectURL(new Blob([audioBytes], { type: mime }));
+              setAudioTrack({
+                id: `restored-audio-${Date.now()}`,
+                name: storedStudio.audioName,
+                mimeType: mime,
+                size: audioBytes.byteLength,
+                data: audioBytes,
+                url,
+              });
+            }
           }
-        }
-        if (restoredSlides.length > 0) setSlides(restoredSlides);
 
-        if (storedStudio.audioData && storedStudio.audioName) {
-          const audioBytes = new Uint8Array(storedStudio.audioData);
-          const mime = storedStudio.audioMimeType || 'audio/mpeg';
-          const url = URL.createObjectURL(new Blob([audioBytes], { type: mime }));
-          setAudioTrack({
-            id: `restored-audio-${Date.now()}`,
-            name: storedStudio.audioName,
-            mimeType: mime,
-            size: audioBytes.byteLength,
-            data: audioBytes,
-            url,
+          const streamedStubs: WorkspaceFile[] = [];
+          await loadWorkspaceFileIndex({
+            signal: controller.signal,
+            onProgress: (prog) => {
+              if (!cancelled && !controller.signal.aborted) {
+                setOfflineIndexProgress(prog);
+              }
+            },
+            onBatch: (batch) => {
+              if (cancelled || controller.signal.aborted) {
+                batch.forEach((f) => {
+                  if (f.blobUrl) URL.revokeObjectURL(f.blobUrl);
+                  if (f.thumbnailUrl) URL.revokeObjectURL(f.thumbnailUrl);
+                });
+                return;
+              }
+              batch.forEach((f) => {
+                persistedIdsRef.current.add(f.id);
+                streamedStubs.push(f);
+              });
+              setFiles((prev) => {
+                if (prev.length === 0) return [...batch];
+                const seen = new Set(prev.map((p) => p.id));
+                const fresh = batch.filter((b) => !seen.has(b.id));
+                return fresh.length > 0 ? [...prev, ...fresh] : prev;
+              });
+            },
           });
-        }
-      }
 
-      setHydrated(true);
-    })();
+          if (cancelled || controller.signal.aborted) {
+            return;
+          }
+
+          if (storedStudio && storedStudio.slides.length > 0) {
+            const fileMap = new Map(
+              (streamedStubs.length > 0 ? streamedStubs : filesRef.current).map((f) => [f.id, f])
+            );
+            const restoredSlides: SlideItem[] = [];
+            for (const meta of storedStudio.slides) {
+              const match = fileMap.get(meta.fileId);
+              if (match && match.category === 'image') {
+                restoredSlides.push({
+                  id: meta.id,
+                  fileId: match.id,
+                  name: match.name,
+                  url: match.blobUrl || match.thumbnailUrl || '',
+                  thumbnailUrl: match.thumbnailUrl,
+                  folderPath: match.folderPath,
+                  duration: meta.duration,
+                  transition: meta.transition,
+                  caption: meta.caption,
+                  width: meta.width ?? match.width,
+                  height: meta.height ?? match.height,
+                  luminance: meta.luminance ?? match.luminance,
+                  capturedAt: match.capturedAt,
+                  lastModified: match.lastModified,
+                });
+              }
+            }
+            if (restoredSlides.length > 0) setSlides(restoredSlides);
+          }
+
+          setOfflineIndexProgress(null);
+          setHydrated(true);
+        })();
+      },
+      startedOnLanding ? 160 : 0
+    );
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
       filesRef.current.forEach((f) => {
         if (f.blobUrl) URL.revokeObjectURL(f.blobUrl);
         if (f.thumbnailUrl) URL.revokeObjectURL(f.thumbnailUrl);
       });
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Refresh storage usage estimate whenever files change
+  // Refresh storage usage estimate whenever file count or total size changes (debounced during batch streaming)
   useEffect(() => {
-    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-    estimateLocalStorageUsage(totalBytes).then(setStorageStats);
+    const timer = window.setTimeout(() => {
+      const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+      estimateLocalStorageUsage(totalBytes).then(setStorageStats);
+    }, 180);
+    return () => window.clearTimeout(timer);
   }, [files]);
 
-  // Autosave Studio state locally
+  // Debounced autosave of Studio state locally (prevents repeated audio buffer copies on every edit)
   useEffect(() => {
     if (!hydrated) return;
-    const now = Date.now();
-    const audioCopy = audioTrack?.data
-      ? (() => {
-          const c = new Uint8Array(audioTrack.data.byteLength);
-          c.set(audioTrack.data);
-          return c.buffer;
-        })()
-      : undefined;
+    if (skipFirstStudioSaveRef.current) {
+      skipFirstStudioSaveRef.current = false;
+      return;
+    }
 
-    const payload: PersistedStudioState = {
-      title: studioTitle,
-      templateId: studioTemplateId,
-      aspectRatio,
-      musicVolume,
-      slides: slides.map((s) => ({
-        id: s.id,
-        fileId: s.fileId,
-        duration: s.duration,
-        transition: s.transition,
-        caption: s.caption,
-        width: s.width,
-        height: s.height,
-        luminance: s.luminance,
-      })),
-      audioName: audioTrack?.name,
-      audioMimeType: audioTrack?.mimeType,
-      audioData: audioCopy,
-      updatedAt: now,
-    };
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      const audioCopy = audioTrack?.data
+        ? (() => {
+            if (
+              audioTrack.data.buffer instanceof ArrayBuffer &&
+              audioTrack.data.byteOffset === 0 &&
+              audioTrack.data.byteLength === audioTrack.data.buffer.byteLength
+            ) {
+              return audioTrack.data.buffer;
+            }
+            const c = new Uint8Array(audioTrack.data.byteLength);
+            c.set(audioTrack.data);
+            return c.buffer;
+          })()
+        : undefined;
 
-    saveMetaValue('studioState', payload).then(() => setAutosavedAt(now));
+      const payload: PersistedStudioState = {
+        title: studioTitle,
+        templateId: studioTemplateId,
+        aspectRatio,
+        musicVolume,
+        slides: slides.map((s) => ({
+          id: s.id,
+          fileId: s.fileId,
+          duration: s.duration,
+          transition: s.transition,
+          caption: s.caption,
+          width: s.width,
+          height: s.height,
+          luminance: s.luminance,
+        })),
+        audioName: audioTrack?.name,
+        audioMimeType: audioTrack?.mimeType,
+        audioData: audioCopy,
+        updatedAt: now,
+      };
+
+      saveMetaValue('studioState', payload).then(() => setAutosavedAt(now));
+    }, 450);
+
+    return () => window.clearTimeout(timer);
   }, [
     hydrated,
     studioTitle,
@@ -466,7 +751,9 @@ export default function App() {
                     ...target,
                     originalData: target.data,
                     originalSize: target.size,
+                    hasOriginal: true,
                     data: res.data,
+                    dataLoaded: true,
                     size: res.data.byteLength,
                     mimeType: res.mimeType,
                     blobUrl: res.blobUrl,
@@ -553,9 +840,11 @@ export default function App() {
     if (createdRoots.length > 0) {
       setFiles(workingFiles);
       setExplicitFolders(workingFolders);
-      // Persist only newly added files in chunked background batches so UI renders instantly
+      // Persist newly added files in yielded batches, then trim surplus RAM above device LRU cap
       void Promise.all([
-        upsertWorkspaceFiles(newlyAddedFiles),
+        upsertWorkspaceFiles(newlyAddedFiles).then((savedOk) => {
+          if (savedOk) registerPersistedAndTrimRam(newlyAddedFiles);
+        }),
         saveMetaValue('explicitFolders', workingFolders),
       ]);
 
@@ -592,7 +881,7 @@ export default function App() {
     if (batchErrors.length > 0) {
       setErrorMessage(batchErrors.join(' | '));
     }
-  }, []);
+  }, [registerPersistedAndTrimRam]);
 
   const handleCancelExtraction = useCallback(() => {
     zipAbortRef.current?.abort();
@@ -636,8 +925,10 @@ export default function App() {
           getImageProcessingConcurrency(),
           async (idx) => {
             const file = validTargets[idx];
-            const cleanSource = file.originalData ?? file.data;
-            const cleanOriginalSize = file.originalSize ?? file.size;
+            const cleanSource = await resolveWorkspaceFileBytes(file, {
+              preferOriginal: Boolean(file.hasOriginal || file.originalData),
+            });
+            const cleanOriginalSize = file.originalSize ?? cleanSource.byteLength;
             const res = await enhanceImageBytes(cleanSource, file.mimeType, preset, {
               maxEdge: validTargets.length === 1 ? 3200 : 2400,
               quality: validTargets.length === 1 ? 0.9 : 0.88,
@@ -651,7 +942,9 @@ export default function App() {
               ...file,
               originalData: cleanSource,
               originalSize: cleanOriginalSize,
+              hasOriginal: true,
               data: res.data,
+              dataLoaded: true,
               size: res.data.byteLength,
               mimeType: res.mimeType,
               blobUrl: res.blobUrl,
@@ -670,7 +963,10 @@ export default function App() {
 
         const nextFiles = filesRef.current.map((f) => updatedMap.get(f.id) ?? f);
         setFiles(nextFiles);
-        void upsertWorkspaceFiles(Array.from(updatedMap.values()));
+        const updatedList = Array.from(updatedMap.values());
+        void upsertWorkspaceFiles(updatedList).then((savedOk) => {
+          if (savedOk) registerPersistedAndTrimRam(updatedList);
+        });
 
         if (slideUrlUpdates.size > 0) {
           setSlides((prev) =>
@@ -701,67 +997,83 @@ export default function App() {
         setEnhancingBusy(false);
       }
     },
-    []
+    [registerPersistedAndTrimRam]
   );
 
-  const handleRevertImages = useCallback(async (targets: WorkspaceFile[]) => {
-    const revertable = targets.filter((f) => Boolean(f.originalData));
-    if (revertable.length === 0) return;
+  const handleRevertImages = useCallback(
+    async (targets: WorkspaceFile[]) => {
+      const revertable = targets.filter((f) => Boolean(f.hasOriginal || f.originalData));
+      if (revertable.length === 0) return;
 
-    const updatedMap = new Map<string, WorkspaceFile>();
-    const slideUrlUpdates = new Map<string, string>();
+      const updatedMap = new Map<string, WorkspaceFile>();
+      const slideUrlUpdates = new Map<string, string>();
 
-    for (const file of revertable) {
-      const orig = file.originalData!;
-      const origMime = getMimeType(file.name);
-      const blobUrl = URL.createObjectURL(createSafePreviewBlob(orig, file.name, origMime));
-      const freshThumb = await generateImageThumbnail(orig, origMime);
-      if (file.blobUrl) URL.revokeObjectURL(file.blobUrl);
-      if (freshThumb && file.thumbnailUrl) URL.revokeObjectURL(file.thumbnailUrl);
+      for (const file of revertable) {
+        let orig = file.originalData;
+        if (!orig) {
+          const loaded = await loadWorkspaceFilePayload(file.id, { includeOriginal: true });
+          orig = loaded?.originalData;
+        }
+        if (!orig) continue;
 
-      updatedMap.set(file.id, {
-        ...file,
-        data: orig,
-        size: file.originalSize ?? orig.byteLength,
-        mimeType: origMime,
-        blobUrl,
-        thumbnailData: freshThumb?.data ?? file.thumbnailData,
-        thumbnailMimeType: freshThumb?.mimeType ?? file.thumbnailMimeType,
-        thumbnailUrl: freshThumb?.url ?? file.thumbnailUrl,
-        luminance: freshThumb?.luminance ?? file.luminance,
-        originalData: undefined,
-        originalSize: undefined,
-        enhancedPreset: undefined,
+        const origMime = getMimeType(file.name);
+        const blobUrl = URL.createObjectURL(createSafePreviewBlob(orig, file.name, origMime));
+        const freshThumb = await generateImageThumbnail(orig, origMime);
+        if (file.blobUrl) URL.revokeObjectURL(file.blobUrl);
+        if (freshThumb && file.thumbnailUrl) URL.revokeObjectURL(file.thumbnailUrl);
+
+        updatedMap.set(file.id, {
+          ...file,
+          data: orig,
+          dataLoaded: true,
+          size: file.originalSize ?? orig.byteLength,
+          mimeType: origMime,
+          blobUrl,
+          thumbnailData: freshThumb?.data ?? file.thumbnailData,
+          thumbnailMimeType: freshThumb?.mimeType ?? file.thumbnailMimeType,
+          thumbnailUrl: freshThumb?.url ?? file.thumbnailUrl,
+          luminance: freshThumb?.luminance ?? file.luminance,
+          originalData: undefined,
+          originalSize: undefined,
+          hasOriginal: false,
+          enhancedPreset: undefined,
+        });
+        slideUrlUpdates.set(file.id, blobUrl);
+      }
+
+      if (updatedMap.size === 0) return;
+
+      const nextFiles = filesRef.current.map((f) => updatedMap.get(f.id) ?? f);
+      setFiles(nextFiles);
+      const updatedList = Array.from(updatedMap.values());
+      void upsertWorkspaceFiles(updatedList).then((savedOk) => {
+        if (savedOk) registerPersistedAndTrimRam(updatedList);
       });
-      slideUrlUpdates.set(file.id, blobUrl);
-    }
 
-    const nextFiles = filesRef.current.map((f) => updatedMap.get(f.id) ?? f);
-    setFiles(nextFiles);
-    void upsertWorkspaceFiles(Array.from(updatedMap.values()));
+      if (slideUrlUpdates.size > 0) {
+        setSlides((prev) =>
+          prev.map((s) => {
+            const updated = updatedMap.get(s.fileId);
+            return updated
+              ? {
+                  ...s,
+                  url: updated.blobUrl!,
+                  thumbnailUrl: updated.thumbnailUrl ?? s.thumbnailUrl,
+                  luminance: updated.luminance ?? s.luminance,
+                }
+              : s;
+          })
+        );
+      }
 
-    if (slideUrlUpdates.size > 0) {
-      setSlides((prev) =>
-        prev.map((s) => {
-          const updated = updatedMap.get(s.fileId);
-          return updated
-            ? {
-                ...s,
-                url: updated.blobUrl!,
-                thumbnailUrl: updated.thumbnailUrl ?? s.thumbnailUrl,
-                luminance: updated.luminance ?? s.luminance,
-              }
-            : s;
-        })
+      setStatusMessage(
+        updatedMap.size === 1
+          ? `Restored original pixels for "${revertable[0].name}".`
+          : `Restored originals for ${updatedMap.size} photos.`
       );
-    }
-
-    setStatusMessage(
-      revertable.length === 1
-        ? `Restored original pixels for "${revertable[0].name}".`
-        : `Restored originals for ${revertable.length} photos.`
-    );
-  }, []);
+    },
+    [registerPersistedAndTrimRam]
+  );
 
   const handleCreateFolder = useCallback(
     (rawPath: string) => {
@@ -797,7 +1109,7 @@ export default function App() {
         };
         return changed;
       });
-      if (changed) void upsertWorkspaceFiles([changed]);
+      if (changed) void updateWorkspaceFileMeta([changed]);
       return next;
     });
     setStatusMessage('File renamed and persisted locally.');
@@ -816,7 +1128,7 @@ export default function App() {
         };
         return changed;
       });
-      if (changed) void upsertWorkspaceFiles([changed]);
+      if (changed) void updateWorkspaceFileMeta([changed]);
       return next;
     });
     setStatusMessage(
@@ -824,21 +1136,41 @@ export default function App() {
     );
   }, []);
 
-  const handleDownloadSingle = useCallback((file: WorkspaceFile) => {
-    const copy = new Uint8Array(file.data.byteLength);
-    copy.set(file.data);
-    const blob = new Blob([copy.buffer], { type: file.mimeType });
-    triggerBlobDownload(blob, file.name);
+  const handleDownloadSingle = useCallback(async (file: WorkspaceFile) => {
+    try {
+      const bytes = await resolveWorkspaceFileBytes(file);
+      const source =
+        bytes.buffer instanceof ArrayBuffer &&
+        bytes.byteOffset === 0 &&
+        bytes.byteLength === bytes.buffer.byteLength
+          ? bytes.buffer
+          : bytes.slice().buffer;
+      const blob = new Blob([source], { type: file.mimeType });
+      triggerBlobDownload(blob, file.name);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : `Unable to download "${file.name}".`
+      );
+    }
   }, []);
 
   const handleDownloadZipSubset = useCallback(
     async (subset: WorkspaceFile[], zipFilename: string) => {
       if (subset.length === 0) return;
       try {
-        setPackingProgress(5);
-        const blob = await buildZipArchive(
-          subset.map((f) => ({ path: f.path, data: f.data })),
-          (pct) => setPackingProgress(pct)
+        setPackingProgress(2);
+        const resolved: Array<{ path: string; data: Uint8Array }> = [];
+        for (let i = 0; i < subset.length; i++) {
+          const f = subset[i];
+          const bytes = await resolveWorkspaceFileBytes(f);
+          resolved.push({ path: f.path, data: bytes });
+          if (i % 10 === 9 || i === subset.length - 1) {
+            setPackingProgress(2 + Math.round(((i + 1) / subset.length) * 18));
+            await new Promise<void>((r) => setTimeout(r, 0));
+          }
+        }
+        const blob = await buildZipArchive(resolved, (pct) =>
+          setPackingProgress(20 + Math.round(pct * 0.8))
         );
         triggerBlobDownload(blob, zipFilename);
         setStatusMessage(`Created and downloaded "${zipFilename}".`);
@@ -863,6 +1195,8 @@ export default function App() {
         targets.forEach((t) => {
           if (t.blobUrl) URL.revokeObjectURL(t.blobUrl);
           if (t.thumbnailUrl) URL.revokeObjectURL(t.thumbnailUrl);
+          lruRef.current?.delete(t.id);
+          persistedIdsRef.current.delete(t.id);
         });
 
         setFiles((prev) => {
@@ -884,6 +1218,10 @@ export default function App() {
         'This removes all extracted files and folders from local IndexedDB storage. Saved slideshow templates and history stay intact unless removed separately.',
       confirmLabel: 'Clear Workspace',
       onConfirm: () => {
+        indexAbortRef.current?.abort();
+        setOfflineIndexProgress(null);
+        lruRef.current?.clear();
+        persistedIdsRef.current.clear();
         filesRef.current.forEach((f) => {
           if (f.blobUrl) URL.revokeObjectURL(f.blobUrl);
           if (f.thumbnailUrl) URL.revokeObjectURL(f.thumbnailUrl);
@@ -891,8 +1229,8 @@ export default function App() {
         setFiles([]);
         setExplicitFolders([]);
         setSlides([]);
-        saveWorkspaceFiles([]);
-        saveMetaValue('explicitFolders', []);
+        void saveWorkspaceFiles([]);
+        void saveMetaValue('explicitFolders', []);
         setStatusMessage('Workspace cache cleared.');
         setConfirmState(null);
       },
@@ -901,22 +1239,24 @@ export default function App() {
 
   const addWorkspaceImagesToSlideshow = useCallback(
     async (imgFiles: WorkspaceFile[], openStudio = true) => {
-      const validImages = imgFiles.filter((f) => f.category === 'image' && f.blobUrl);
+      const validImages = imgFiles.filter((f) => f.category === 'image');
       if (validImages.length === 0) return;
 
       const template = getSlideshowTemplate(studioTemplateId);
       const newSlides: SlideItem[] = await Promise.all(
         validImages.map(async (f, idx) => {
-          // Reuse off-thread worker metrics when already sampled during extraction
+          const previewSrc = f.blobUrl || f.thumbnailUrl || '';
           const metrics =
             f.width && f.height && typeof f.luminance === 'number'
               ? { width: f.width, height: f.height, luminance: f.luminance }
-              : await measureImageMetrics(f.blobUrl!);
+              : previewSrc
+                ? await measureImageMetrics(previewSrc)
+                : { width: 1600, height: 1200, luminance: 0.5 };
           return {
             id: `slide-${f.id}-${Date.now()}-${idx}`,
             fileId: f.id,
             name: f.name,
-            url: f.blobUrl!,
+            url: previewSrc,
             thumbnailUrl: f.thumbnailUrl,
             folderPath: f.folderPath,
             duration: template.defaultDuration,
@@ -933,8 +1273,12 @@ export default function App() {
 
       setSlides((prev) => [...prev, ...newSlides]);
       if (openStudio) setActiveSection('studio');
+      // Eagerly hydrate only the first newly added slide for crisp preview without bloating RAM
+      if (validImages[0] && validImages[0].dataLoaded === false) {
+        void ensureFileHydrated(validImages[0].id, { pinGroup: 'studio' });
+      }
     },
-    [studioTemplateId]
+    [studioTemplateId, ensureFileHydrated]
   );
 
   const handleAddDirectImages = useCallback(
@@ -978,13 +1322,15 @@ export default function App() {
       if (addedFiles.length > 0) {
         setFiles((prev) => {
           const next = [...prev, ...addedFiles];
-          void upsertWorkspaceFiles(addedFiles);
+          void upsertWorkspaceFiles(addedFiles).then((savedOk) => {
+            if (savedOk) registerPersistedAndTrimRam(addedFiles);
+          });
           return next;
         });
         await addWorkspaceImagesToSlideshow(addedFiles, false);
       }
     },
-    [addWorkspaceImagesToSlideshow]
+    [addWorkspaceImagesToSlideshow, registerPersistedAndTrimRam]
   );
 
   const handleUploadAudioFile = useCallback(async (file: File) => {
@@ -1004,22 +1350,29 @@ export default function App() {
     });
   }, []);
 
-  const handleSelectWorkspaceAudio = useCallback((file: WorkspaceFile) => {
-    const copy = new Uint8Array(file.data.byteLength);
-    copy.set(file.data);
-    const url = URL.createObjectURL(new Blob([copy.buffer], { type: file.mimeType }));
-    setAudioTrack((prev) => {
-      if (prev?.url) URL.revokeObjectURL(prev.url);
-      return {
-        id: `ws-audio-${file.id}`,
-        name: file.name,
-        mimeType: file.mimeType,
-        size: file.size,
-        data: copy,
-        url,
-      };
-    });
-    setActiveSection('studio');
+  const handleSelectWorkspaceAudio = useCallback(async (file: WorkspaceFile) => {
+    try {
+      const bytes = await resolveWorkspaceFileBytes(file);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const url = URL.createObjectURL(new Blob([copy.buffer], { type: file.mimeType }));
+      setAudioTrack((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return {
+          id: `ws-audio-${file.id}`,
+          name: file.name,
+          mimeType: file.mimeType,
+          size: copy.byteLength,
+          data: copy,
+          url,
+        };
+      });
+      setActiveSection('studio');
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : `Unable to load audio "${file.name}".`
+      );
+    }
   }, []);
 
   const handleApplyTemplate = useCallback(
@@ -1069,18 +1422,19 @@ export default function App() {
       const restored: SlideItem[] = [];
       for (const s of record.slides) {
         const match = fileMap.get(s.fileId);
-        if (match?.blobUrl) {
+        if (match && match.category === 'image') {
           restored.push({
             id: s.id,
             fileId: match.id,
             name: match.name,
-            url: match.blobUrl,
+            url: match.blobUrl || match.thumbnailUrl || '',
+            thumbnailUrl: match.thumbnailUrl,
             duration: s.duration,
             transition: s.transition,
             caption: s.caption,
-            width: s.width,
-            height: s.height,
-            luminance: s.luminance,
+            width: s.width ?? match.width,
+            height: s.height ?? match.height,
+            luminance: s.luminance ?? match.luminance,
           });
         }
       }
@@ -1122,13 +1476,28 @@ export default function App() {
       .filter((f): f is WorkspaceFile => Boolean(f));
     if (originFiles.length === 0) return;
 
-    const blob = await buildZipArchive(
-      originFiles.map((f, idx) => ({
-        path: `${String(idx + 1).padStart(2, '0')}-${f.name}`,
-        data: f.originalData ?? f.data,
-      }))
-    );
-    triggerBlobDownload(blob, `${studioTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'slideshow'}-originals.zip`);
+    try {
+      const entries: Array<{ path: string; data: Uint8Array }> = [];
+      for (let idx = 0; idx < originFiles.length; idx++) {
+        const f = originFiles[idx];
+        const data = await resolveWorkspaceFileBytes(f, {
+          preferOriginal: Boolean(f.hasOriginal || f.originalData),
+        });
+        entries.push({
+          path: `${String(idx + 1).padStart(2, '0')}-${f.name}`,
+          data,
+        });
+      }
+      const blob = await buildZipArchive(entries);
+      triggerBlobDownload(
+        blob,
+        `${studioTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'slideshow'}-originals.zip`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to pack slideshow originals.'
+      );
+    }
   }, [files, slides, studioTitle]);
 
   const openCloudVaultModal = useCallback(
@@ -1228,7 +1597,8 @@ export default function App() {
           return next;
         });
         setExplicitFolders((prev) => mergeFolderLists(prev, ['beamed']));
-        await upsertWorkspaceFiles(directRecords);
+        const savedOk = await upsertWorkspaceFiles(directRecords);
+        if (savedOk) registerPersistedAndTrimRam(directRecords);
         const stats = await estimateLocalStorageUsage(nextTotalBytes);
         setStorageStats(stats);
         setStatusMessage(
@@ -1240,7 +1610,7 @@ export default function App() {
         await handleExtractZipFiles(zipBatch);
       }
     },
-    [handleExtractZipFiles]
+    [handleExtractZipFiles, registerPersistedAndTrimRam]
   );
 
   const handleCancelCloudOperation = useCallback(() => {
@@ -1382,8 +1752,19 @@ export default function App() {
           });
         }
 
+        const prevLen = filesRef.current.length;
+        const filesToPersist = mergeIntoExisting ? nextFiles.slice(prevLen) : nextFiles;
         void Promise.all([
-          mergeIntoExisting ? upsertWorkspaceFiles(nextFiles.slice(filesRef.current.length)) : saveWorkspaceFiles(nextFiles),
+          (mergeIntoExisting
+            ? upsertWorkspaceFiles(filesToPersist)
+            : (() => {
+                lruRef.current?.clear();
+                persistedIdsRef.current.clear();
+                return saveWorkspaceFiles(filesToPersist);
+              })()
+          ).then((savedOk) => {
+            if (savedOk) registerPersistedAndTrimRam(filesToPersist);
+          }),
           saveMetaValue('explicitFolders', nextFolders),
         ]);
 
@@ -1406,7 +1787,7 @@ export default function App() {
         setCloudProgress(null);
       }
     },
-    [slides.length]
+    [slides.length, registerPersistedAndTrimRam]
   );
 
   const handleClearCloudVault = useCallback(
@@ -1554,6 +1935,9 @@ export default function App() {
                   onSendImagesToSlideshow={(imgs) => addWorkspaceImagesToSlideshow(imgs, true)}
                   onUseAudioInSlideshow={handleSelectWorkspaceAudio}
                   linkedVaultUsername={linkedVaultUsername}
+                  offlineIndexProgress={offlineIndexProgress}
+                  onHydrateFile={ensureFileHydrated}
+                  onSetHydrationPins={setHydrationPins}
                   onOpenCloudVault={openCloudVaultModal}
                   onOpenBeam={openBeamModal}
                 />
@@ -1570,6 +1954,7 @@ export default function App() {
                   autosavedAt={autosavedAt}
                   workspaceImages={workspaceImages}
                   workspaceAudioFiles={workspaceAudioFiles}
+                  onHydrateFile={ensureFileHydrated}
                   onChangeTitle={setStudioTitle}
                   onUpdateSlides={setSlides}
                   onChangeAspectRatio={setAspectRatio}

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { WorkspaceFile } from '../types/workspace';
 import { formatBytes } from '../utils/archiveSecurity';
+import { resolveWorkspaceFileBytes } from '../utils/storage';
 import { buildZipArchive } from '../utils/zipClient';
 import {
   BeamSession,
@@ -248,9 +249,14 @@ export function BeamTransferModal({
     setPackingZip(true);
     setSending(true);
     try {
-      const zipBlob = await buildZipArchive(
-        workspaceFiles.map((f) => ({ path: f.path, data: f.data }))
-      );
+      const resolvedEntries: Array<{ path: string; data: Uint8Array }> = [];
+      for (const f of workspaceFiles) {
+        resolvedEntries.push({
+          path: f.path,
+          data: await resolveWorkspaceFileBytes(f),
+        });
+      }
+      const zipBlob = await buildZipArchive(resolvedEntries);
       const zipBytes = new Uint8Array(await zipBlob.arrayBuffer());
       setPackingZip(false);
       const stamp = new Date().toISOString().slice(0, 10);
