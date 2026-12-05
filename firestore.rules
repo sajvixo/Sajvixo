@@ -21,7 +21,7 @@ service cloud.firestore {
     }
 
     function isValidChunkId(chunkId) {
-      return chunkId is string && chunkId.size() >= 10 && chunkId.size() <= 68 && chunkId.matches('^[a-zA-Z0-9_\\-]{8,64}_[0-9]{1,3}$');
+      return chunkId is string && chunkId.size() >= 10 && chunkId.size() <= 69 && chunkId.matches('^[a-zA-Z0-9_\\-]{8,64}_[0-9]{1,4}$');
     }
 
     function isValidVaultHeader(data, vaultId) {
@@ -86,16 +86,16 @@ service cloud.firestore {
         && data.wrappedMeta is string && data.wrappedMeta.size() <= 8192
         && data.dataIv is string && data.dataIv.size() <= 32
         && data.activeRevision is string && data.activeRevision.size() <= 64 && data.activeRevision.matches('^$|^[a-zA-Z0-9_\\-]{8,64}$')
-        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 150
-        && data.totalCipherBytes is int && data.totalCipherBytes >= 0 && data.totalCipherBytes <= 105000000
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 1800
+        && data.totalCipherBytes is int && data.totalCipherBytes >= 0 && data.totalCipherBytes <= 1650000000
         && data.pendingRevision is string && data.pendingRevision.size() <= 64 && data.pendingRevision.matches('^$|^[a-zA-Z0-9_\\-]{8,64}$')
-        && data.pendingChunkCount is int && data.pendingChunkCount >= 0 && data.pendingChunkCount <= 150
+        && data.pendingChunkCount is int && data.pendingChunkCount >= 0 && data.pendingChunkCount <= 1800
         && data.pendingBatchTokenHash is string && data.pendingBatchTokenHash.size() <= 64 && data.pendingBatchTokenHash.matches('^$|^[a-f0-9]{64}$')
         && data.pendingKdfSalt is string && data.pendingKdfSalt.size() <= 64
         && data.pendingMetaIv is string && data.pendingMetaIv.size() <= 32
         && data.pendingWrappedMeta is string && data.pendingWrappedMeta.size() <= 8192
         && data.pendingDataIv is string && data.pendingDataIv.size() <= 32
-        && data.pendingTotalCipherBytes is int && data.pendingTotalCipherBytes >= 0 && data.pendingTotalCipherBytes <= 105000000
+        && data.pendingTotalCipherBytes is int && data.pendingTotalCipherBytes >= 0 && data.pendingTotalCipherBytes <= 1650000000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -190,7 +190,8 @@ service cloud.firestore {
         && incoming().metaIv == existing().pendingMetaIv
         && incoming().wrappedMeta == existing().pendingWrappedMeta
         && incoming().dataIv == existing().pendingDataIv
-        && incoming().totalCipherBytes == existing().pendingTotalCipherBytes
+        && incoming().totalCipherBytes >= 17
+        && incoming().totalCipherBytes <= existing().pendingTotalCipherBytes
         && incoming().pendingRevision == ''
         && incoming().pendingChunkCount == 0
         && incoming().pendingBatchTokenHash == ''
@@ -247,7 +248,7 @@ service cloud.firestore {
           'vaultId',
           'revision',
           'index',
-          'dataB64',
+          'dataBytes',
           'batchToken',
           'createdAt'
         ])
@@ -255,14 +256,14 @@ service cloud.firestore {
           'vaultId',
           'revision',
           'index',
-          'dataB64',
+          'dataBytes',
           'batchToken',
           'createdAt'
         ])
         && data.vaultId is string && data.vaultId.size() == 64 && data.vaultId == vaultId
         && data.revision is string && data.revision.size() >= 8 && data.revision.size() <= 64 && data.revision.matches('^[a-zA-Z0-9_\\-]{8,64}$')
-        && data.index is int && data.index >= 0 && data.index < 150
-        && data.dataB64 is string && data.dataB64.size() >= 1 && data.dataB64.size() <= 960000
+        && data.index is int && data.index >= 0 && data.index < 1800
+        && data.dataBytes is bytes && data.dataBytes.size() >= 17 && data.dataBytes.size() <= 960000
         && data.batchToken is string && data.batchToken.size() >= 32 && data.batchToken.size() <= 64 && data.batchToken.matches('^[a-f0-9]{32,64}$')
         && data.createdAt is timestamp;
     }

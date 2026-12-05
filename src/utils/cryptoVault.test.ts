@@ -2,18 +2,25 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CHUNK_RAW_BYTES,
+  createVaultV2StreamPlan,
   decryptVaultMeta,
   decryptVaultPayload,
+  decryptVaultV2Chunk,
+  deriveChunkIv,
+  deriveVaultAesKey,
   deriveVaultId,
   deriveWriteProof,
   encryptVaultPayload,
+  encryptVaultV2Chunk,
   generateStrongVaultKey,
   MAX_VAULT_CHUNKS,
   MAX_VAULT_CIPHER_BYTES,
   normalizeVaultUsername,
+  randomBytes,
   reassembleChunksToCiphertext,
   splitCiphertextIntoChunks,
   validateVaultCredentials,
+  VaultV2StreamAssembler,
   type VaultSummaryMeta,
   type VaultWorkspaceSnapshot,
 } from './cryptoVault';
@@ -144,12 +151,178 @@ test('splitCiphertextIntoChunks and reassembleChunksToCiphertext round-trip acro
   assert.deepEqual(reassembled, bytes);
 });
 
-test('expanded vault capacity supports 100+ MB within Firestore per-chunk document bounds', () => {
-  assert.equal(CHUNK_RAW_BYTES, 700_000);
-  assert.equal(MAX_VAULT_CHUNKS, 150);
-  assert.equal(MAX_VAULT_CIPHER_BYTES, 105_000_000);
-  const maxChunkBytes = new Uint8Array(CHUNK_RAW_BYTES).fill(0x5a);
-  const [b64] = splitCiphertextIntoChunks(maxChunkBytes);
-  assert.ok(b64.length <= 960_000, `Expected base64 chunk <= 960000 chars, got ${b64.length}`);
+test('expanded vault capacity supports 1.50 GB within Firestore native-Bytes per-chunk bounds', () => {
+  assert.equal(CHUNK_RAW_BYTES, 900_000);
+  assert.equal(MAX_VAULT_CHUNKS, 1_800);
+  assert.equal(MAX_VAULT_CIPHER_BYTES, 1_610_612_736);
+  // 1 flag byte + CHUNK_RAW_BYTES + 16-byte AES-GCM tag must stay safely below 960,000 byte rule cap
+  assert.ok(CHUNK_RAW_BYTES + 1 + 16 <= 960_000);
+  assert.ok(MAX_VAULT_CHUNKS * CHUNK_RAW_BYTES >= MAX_VAULT_CIPHER_BYTES);
 });
+
+test('SVX2 streaming encryption/decryption round-trips across multi-chunk boundaries and rejects tampering/reordering', async () => {
+  const compressibleText = new TextEncoder().encode('SAJVIXO editorial atelier notes. '.repeat(220));
+  const randomLikeImage = new Uint8Array(4096).map((_, i) => (i * 73 + (i >> 3) * 19) % 256);
+  const originalImage = new Uint8Array(2048).map((_, i) => (i * 41 + 13) % 256);
+  const audioBytes = new Uint8Array(1536).map((_, i) => (i * 29) % 256);
+
+  const snapshot: VaultWorkspaceSnapshot = {
+    version: 1,
+    explicitFolders: ['shoot-a', 'shoot-a/notes'],
+    files: [
+      {
+        meta: {
+          id: 'txt-1',
+          name: 'notes.txt',
+          path: 'shoot-a/notes/notes.txt',
+          folderPath: 'shoot-a/notes',
+          extension: 'txt',
+          size: compressibleText.byteLength,
+          category: 'text',
+          mimeType: 'text/plain',
+          lastModified: 1700000000000,
+          dataByteLength: compressibleText.byteLength,
+          originalByteLength: 0,
+        },
+        data: compressibleText,
+      },
+      {
+        meta: {
+          id: 'img-1',
+          name: 'frame.jpg',
+          path: 'shoot-a/frame.jpg',
+          folderPath: 'shoot-a',
+          extension: 'jpg',
+          size: randomLikeImage.byteLength,
+          category: 'image',
+          mimeType: 'image/jpeg',
+          lastModified: 1700000001000,
+          enhancedPreset: 'warm',
+          originalSize: originalImage.byteLength,
+          dataByteLength: randomLikeImage.byteLength,
+          originalByteLength: originalImage.byteLength,
+        },
+        data: randomLikeImage,
+        originalData: originalImage,
+      },
+    ],
+    studio: {
+      title: 'Monsoon Reel',
+      templateId: 'photo-story',
+      aspectRatio: '9:16',
+      musicVolume: 0.65,
+      slides: [
+        {
+          id: 's1',
+          fileId: 'img-1',
+          name: 'frame.jpg',
+          duration: 3.5,
+          transition: 'fade',
+        },
+      ],
+      audio: {
+        name: 'score.wav',
+        mimeType: 'audio/wav',
+        size: audioBytes.byteLength,
+        data: audioBytes,
+      },
+    },
+  };
+
+  // Force many chunk boundaries (1024-byte chunks) spanning header, text, image, originalData, and audio
+  const plan = createVaultV2StreamPlan(snapshot, 1024);
+  assert.ok(plan.chunkCount >= 10, `Expected >=10 chunks, got ${plan.chunkCount}`);
+
+  const salt = randomBytes(16);
+  const baseIv = randomBytes(12);
+  const aesKey = await deriveVaultAesKey('SVX-TEST-KEY1-KEY2-KEY3', salt);
+  const wrongKey = await deriveVaultAesKey('SVX-WRONG-KEY-9999-0000', salt);
+  const vaultId = await deriveVaultId('monsoon-vault');
+  const revision = 'rev2_0123456789abcdef0123';
+
+  // Unique IV per chunk index
+  assert.notDeepEqual(deriveChunkIv(baseIv, 0), deriveChunkIv(baseIv, 1));
+
+  const encryptedChunks: Uint8Array[] = [];
+  for (let i = 0; i < plan.chunkCount; i++) {
+    encryptedChunks.push(
+      await encryptVaultV2Chunk({
+        aesKey,
+        baseIv,
+        rawSlice: plan.readChunk(i),
+        vaultId,
+        revision,
+        index: i,
+        totalChunks: plan.chunkCount,
+      })
+    );
+  }
+
+  // Compressible text chunks should shrink meaningfully
+  const totalCipher = encryptedChunks.reduce((sum, c) => sum + c.byteLength, 0);
+  assert.ok(totalCipher < plan.totalPlainBytes, 'Expected per-chunk zlib to compress repeated text');
+
+  // Reassemble via streaming decoder
+  const assembler = new VaultV2StreamAssembler();
+  for (let i = 0; i < encryptedChunks.length; i++) {
+    const plain = await decryptVaultV2Chunk({
+      aesKey,
+      baseIv,
+      cipherBytes: encryptedChunks[i],
+      vaultId,
+      revision,
+      index: i,
+      totalChunks: plan.chunkCount,
+    });
+    assembler.push(plain);
+  }
+  const restored = assembler.finish();
+  assert.equal(restored.files.length, 2);
+  assert.deepEqual(restored.files[0].data, compressibleText);
+  assert.deepEqual(restored.files[1].data, randomLikeImage);
+  assert.deepEqual(restored.files[1].originalData, originalImage);
+  assert.equal(restored.files[1].meta.enhancedPreset, 'warm');
+  assert.deepEqual(restored.studio.audio?.data, audioBytes);
+  assert.equal(restored.studio.title, 'Monsoon Reel');
+
+  // Wrong key must reject
+  await assert.rejects(() =>
+    decryptVaultV2Chunk({
+      aesKey: wrongKey,
+      baseIv,
+      cipherBytes: encryptedChunks[0],
+      vaultId,
+      revision,
+      index: 0,
+      totalChunks: plan.chunkCount,
+    })
+  );
+
+  // Reordering/splicing chunk 1 into slot 0 must reject via AAD + IV binding
+  await assert.rejects(() =>
+    decryptVaultV2Chunk({
+      aesKey,
+      baseIv,
+      cipherBytes: encryptedChunks[1],
+      vaultId,
+      revision,
+      index: 0,
+      totalChunks: plan.chunkCount,
+    })
+  );
+
+  // Cross-revision replay must reject via AAD
+  await assert.rejects(() =>
+    decryptVaultV2Chunk({
+      aesKey,
+      baseIv,
+      cipherBytes: encryptedChunks[0],
+      vaultId,
+      revision: 'rev2_differentrevision00',
+      index: 0,
+      totalChunks: plan.chunkCount,
+    })
+  );
+});
+
 

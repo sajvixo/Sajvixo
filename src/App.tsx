@@ -54,6 +54,7 @@ import {
 import { applySlideshowTemplate, getSlideshowTemplate } from './utils/templates';
 import {
   clearCloudVaultContents,
+  type CloudStorageMode,
   type CloudVaultProgress,
   loadWorkspaceFromCloudVault,
   saveWorkspaceToCloudVault,
@@ -132,6 +133,7 @@ export default function App() {
   });
 
   const zipInputRef = useRef<HTMLInputElement | null>(null);
+  const cloudAbortRef = useRef<AbortController | null>(null);
   const filesRef = useRef<WorkspaceFile[]>([]);
   filesRef.current = files;
   const foldersRef = useRef<string[]>([]);
@@ -960,21 +962,36 @@ export default function App() {
     []
   );
 
+  const handleCancelCloudOperation = useCallback(() => {
+    cloudAbortRef.current?.abort();
+  }, []);
+
   const handleSaveCloudVault = useCallback(
     async ({
       username,
       secretKey,
-      compactMode,
+      storageMode,
+      skipHeavyMedia,
+      selectedRootFolders,
     }: {
       username: string;
       secretKey: string;
-      compactMode: boolean;
+      storageMode: CloudStorageMode;
+      skipHeavyMedia: boolean;
+      selectedRootFolders?: string[];
     }) => {
+      cloudAbortRef.current?.abort();
+      const controller = new AbortController();
+      cloudAbortRef.current = controller;
+
       setCloudBusy(true);
       setCloudProgress({
-        phase: 'packing',
-        percent: 5,
-        detail: 'Preparing workspace snapshot...',
+        phase: storageMode === 'optimized' ? 'optimizing' : 'packing',
+        percent: 4,
+        detail:
+          storageMode === 'optimized'
+            ? 'Preparing web-optimized photo sync...'
+            : 'Preparing streaming workspace snapshot...',
       });
       try {
         const result = await saveWorkspaceToCloudVault({
@@ -988,7 +1005,10 @@ export default function App() {
           musicVolume,
           slides,
           audioTrack,
-          compactMode,
+          storageMode,
+          skipHeavyMedia,
+          selectedRootFolders,
+          signal: controller.signal,
           onProgress: setCloudProgress,
         });
         setLinkedVaultUsername(result.normalizedUsername);
@@ -998,14 +1018,21 @@ export default function App() {
         } catch {
           // Ignore storage fallback
         }
-        const skippedNote =
-          result.skippedHeavyFiles > 0
-            ? ` (${result.skippedHeavyFiles} heavy non-image file(s) >15 MB omitted in compact mode)`
-            : '';
+        const notes: string[] = [];
+        if (result.optimizedImagesCount > 0) {
+          notes.push(`${result.optimizedImagesCount} photo(s) web-optimized`);
+        }
+        if (result.skippedHeavyFiles > 0) {
+          notes.push(`${result.skippedHeavyFiles} media file(s) >50 MB skipped`);
+        }
+        const extraNote = notes.length > 0 ? ` · ${notes.join(', ')}` : '';
         setStatusMessage(
-          `Saved encrypted Cloud Vault "@${result.normalizedUsername}" persistently (${result.chunkCount} slices)${skippedNote}.`
+          `Saved encrypted Cloud Vault "@${result.normalizedUsername}" persistently (${result.chunkCount} slices${extraNote}).`
         );
       } finally {
+        if (cloudAbortRef.current === controller) {
+          cloudAbortRef.current = null;
+        }
         setCloudBusy(false);
         setCloudProgress(null);
       }
@@ -1023,16 +1050,21 @@ export default function App() {
       secretKey: string;
       mergeIntoExisting: boolean;
     }) => {
+      cloudAbortRef.current?.abort();
+      const controller = new AbortController();
+      cloudAbortRef.current = controller;
+
       setCloudBusy(true);
       setCloudProgress({
         phase: 'downloading',
-        percent: 8,
+        percent: 6,
         detail: 'Connecting to Cloud Vault...',
       });
       try {
         const restored = await loadWorkspaceFromCloudVault({
           username,
           secretKey,
+          signal: controller.signal,
           onProgress: setCloudProgress,
         });
 
@@ -1086,6 +1118,9 @@ export default function App() {
         );
         setActiveSection('workspace');
       } finally {
+        if (cloudAbortRef.current === controller) {
+          cloudAbortRef.current = null;
+        }
         setCloudBusy(false);
         setCloudProgress(null);
       }
@@ -1292,6 +1327,7 @@ export default function App() {
         progress={cloudProgress}
         lastSavedAt={cloudLastSavedAt}
         onClose={() => setCloudModalOpen(false)}
+        onCancelOperation={handleCancelCloudOperation}
         onSaveVault={handleSaveCloudVault}
         onUnlockVault={handleUnlockCloudVault}
         onClearVault={handleClearCloudVault}

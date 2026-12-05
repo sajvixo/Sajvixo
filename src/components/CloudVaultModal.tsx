@@ -2,25 +2,35 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   CloudDownload,
   CloudUpload,
   Copy,
   Eye,
   EyeOff,
+  Folder,
   KeyRound,
   Loader2,
   Lock,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import type { SlideItem, WorkspaceFile } from '../types/workspace';
 import { formatBytes } from '../utils/archiveSecurity';
-import { COMPACT_HEAVY_FILE_BYTES, type CloudVaultProgress } from '../utils/cloudVault';
+import {
+  type CloudStorageMode,
+  type CloudVaultProgress,
+  COMPACT_HEAVY_FILE_BYTES,
+  getRootFolderForFile,
+} from '../utils/cloudVault';
 import {
   generateStrongVaultKey,
   MAX_VAULT_CIPHER_BYTES,
+  SPARK_FREE_TIER_BYTES,
   validateVaultCredentials,
 } from '../utils/cryptoVault';
 
@@ -36,10 +46,13 @@ interface CloudVaultModalProps {
   progress: CloudVaultProgress | null;
   lastSavedAt: number | null;
   onClose: () => void;
+  onCancelOperation: () => void;
   onSaveVault: (params: {
     username: string;
     secretKey: string;
-    compactMode: boolean;
+    storageMode: CloudStorageMode;
+    skipHeavyMedia: boolean;
+    selectedRootFolders?: string[];
   }) => Promise<void>;
   onUnlockVault: (params: {
     username: string;
@@ -48,6 +61,8 @@ interface CloudVaultModalProps {
   }) => Promise<void>;
   onClearVault: (params: { username: string; secretKey: string }) => Promise<void>;
 }
+
+const OPTIMIZABLE_MIN_BYTES = 220 * 1024;
 
 export function CloudVaultModal({
   open,
@@ -59,6 +74,7 @@ export function CloudVaultModal({
   progress,
   lastSavedAt,
   onClose,
+  onCancelOperation,
   onSaveVault,
   onUnlockVault,
   onClearVault,
@@ -67,26 +83,123 @@ export function CloudVaultModal({
   const [username, setUsername] = useState(linkedUsername ?? '');
   const [secretKey, setSecretKey] = useState('');
   const [showKey, setShowKey] = useState(false);
-  const [compactMode, setCompactMode] = useState(false);
+  const [storageMode, setStorageMode] = useState<CloudStorageMode>('original');
+  const [skipHeavyMedia, setSkipHeavyMedia] = useState(false);
+  const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [mergeIntoExisting, setMergeIntoExisting] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedBundle, setCopiedBundle] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localSuccess, setLocalSuccess] = useState<string | null>(null);
+  const [lastActionWasSave, setLastActionWasSave] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
-  const rawTotalBytes = useMemo(
-    () => files.reduce((sum, f) => sum + f.data.byteLength + (f.originalData?.byteLength ?? 0), 0),
-    [files]
+  // Root folder groups (e.g. merged ZIP folders) for optional selective sync
+  const rootFolderGroups = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; count: number; bytes: number }>();
+    for (const f of files) {
+      const key = getRootFolderForFile(f);
+      const existing = map.get(key);
+      const size = f.data.byteLength + (f.originalData?.byteLength ?? 0);
+      if (existing) {
+        existing.count += 1;
+        existing.bytes += size;
+      } else {
+        map.set(key, {
+          key,
+          label: key || 'Root files',
+          count: 1,
+          bytes: size,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.bytes - a.bytes);
+  }, [files]);
+
+  const allFolderKeys = useMemo(
+    () => rootFolderGroups.map((g) => g.key),
+    [rootFolderGroups]
   );
 
-  const compactEstimatedBytes = useMemo(
+  const hasMultipleFolders = rootFolderGroups.length > 1;
+  const effectiveSelectedFolders = useMemo(() => {
+    if (!hasMultipleFolders || selectedFolders.length === 0) return allFolderKeys;
+    const valid = selectedFolders.filter((k) => allFolderKeys.includes(k));
+    return valid.length > 0 ? valid : allFolderKeys;
+  }, [hasMultipleFolders, selectedFolders, allFolderKeys]);
+
+  const scopedFiles = useMemo(() => {
+    if (!hasMultipleFolders) return files;
+    const allowed = new Set(effectiveSelectedFolders);
+    return files.filter((f) => allowed.has(getRootFolderForFile(f)));
+  }, [files, hasMultipleFolders, effectiveSelectedFolders]);
+
+  const heavyMediaStats = useMemo(() => {
+    let count = 0;
+    let bytes = 0;
+    for (const f of scopedFiles) {
+      if (f.category !== 'image' && f.size > COMPACT_HEAVY_FILE_BYTES) {
+        count += 1;
+        bytes += f.data.byteLength;
+      }
+    }
+    return { count, bytes };
+  }, [scopedFiles]);
+
+  const activeFiles = useMemo(
     () =>
-      files
-        .filter((f) => f.category === 'image' || f.size <= COMPACT_HEAVY_FILE_BYTES)
-        .reduce((sum, f) => sum + f.data.byteLength, 0),
-    [files]
+      scopedFiles.filter(
+        (f) => !(skipHeavyMedia && f.category !== 'image' && f.size > COMPACT_HEAVY_FILE_BYTES)
+      ),
+    [scopedFiles, skipHeavyMedia]
   );
+
+  const activeSlideCount = useMemo(() => {
+    const ids = new Set(activeFiles.map((f) => f.id));
+    return slides.filter((s) => ids.has(s.fileId)).length;
+  }, [activeFiles, slides]);
+
+  const sizeBreakdown = useMemo(() => {
+    let originalTotal = 0;
+    let backupBytes = 0;
+    let compactTotal = 0;
+    let optimizedEstTotal = 0;
+    let nonImageBytes = 0;
+    let optimizablePhotoCount = 0;
+
+    for (const f of activeFiles) {
+      const dataLen = f.data.byteLength;
+      const origLen = f.originalData?.byteLength ?? 0;
+      originalTotal += dataLen + origLen;
+      backupBytes += origLen;
+      compactTotal += dataLen;
+
+      if (
+        f.category === 'image' &&
+        f.mimeType !== 'image/gif' &&
+        f.mimeType !== 'image/svg+xml' &&
+        dataLen >= OPTIMIZABLE_MIN_BYTES
+      ) {
+        optimizablePhotoCount += 1;
+        // Conservative estimate for 1920px WebP/JPEG @ 0.80 quality
+        const ratio = f.mimeType === 'image/png' ? 0.18 : 0.35;
+        optimizedEstTotal += Math.min(dataLen, Math.max(90 * 1024, Math.round(dataLen * ratio)));
+      } else {
+        optimizedEstTotal += dataLen;
+        if (f.category !== 'image') nonImageBytes += dataLen;
+      }
+    }
+
+    return {
+      originalTotal,
+      backupBytes,
+      compactTotal,
+      optimizedEstTotal,
+      nonImageBytes,
+      optimizablePhotoCount,
+    };
+  }, [activeFiles]);
 
   const prevOpenRef = useRef(false);
 
@@ -98,14 +211,30 @@ export function CloudVaultModal({
     setTab(initialTab);
     setLocalError(null);
     setLocalSuccess(null);
+    setLastActionWasSave(false);
     setConfirmClearOpen(false);
+    setFolderPickerOpen(false);
+    setSelectedFolders(allFolderKeys);
+    setSkipHeavyMedia(false);
+
     if (linkedUsername && !username) {
       setUsername(linkedUsername);
     }
-    if (rawTotalBytes > MAX_VAULT_CIPHER_BYTES * 0.75) {
-      setCompactMode(true);
+
+    // Smart initial mode suggestion without removing user choice
+    const fullRaw = files.reduce(
+      (sum, f) => sum + f.data.byteLength + (f.originalData?.byteLength ?? 0),
+      0
+    );
+    const fullNoBackups = files.reduce((sum, f) => sum + f.data.byteLength, 0);
+    if (fullRaw > MAX_VAULT_CIPHER_BYTES) {
+      setStorageMode(fullNoBackups <= MAX_VAULT_CIPHER_BYTES ? 'compact' : 'optimized');
+    } else if (fullRaw > SPARK_FREE_TIER_BYTES * 0.8 && fullRaw - fullNoBackups > 50 * 1024 * 1024) {
+      setStorageMode('compact');
+    } else {
+      setStorageMode('original');
     }
-  }, [open, initialTab, linkedUsername, rawTotalBytes, username]);
+  }, [open, initialTab, linkedUsername, username, files, allFolderKeys]);
 
   useEffect(() => {
     if (!open) return;
@@ -118,9 +247,33 @@ export function CloudVaultModal({
 
   if (!open) return null;
 
-  const hasWorkspaceContent = files.length > 0 || slides.length > 0;
-  const displayedEstimate = compactMode ? compactEstimatedBytes : rawTotalBytes;
-  const overHardLimit = displayedEstimate > MAX_VAULT_CIPHER_BYTES;
+  const hasWorkspaceContent = activeFiles.length > 0 || activeSlideCount > 0;
+  const displayedEstimate =
+    storageMode === 'original'
+      ? sizeBreakdown.originalTotal
+      : storageMode === 'compact'
+        ? sizeBreakdown.compactTotal
+        : sizeBreakdown.optimizedEstTotal;
+
+  // In Web Photos mode, don't block submission on rough estimates unless non-image files alone exceed limit
+  const overHardLimit =
+    storageMode === 'optimized'
+      ? sizeBreakdown.nonImageBytes > MAX_VAULT_CIPHER_BYTES
+      : displayedEstimate > MAX_VAULT_CIPHER_BYTES;
+
+  const nearSparkFreeTier = !overHardLimit && displayedEstimate > SPARK_FREE_TIER_BYTES * 0.82;
+  const fillPercent = Math.min(100, (displayedEstimate / MAX_VAULT_CIPHER_BYTES) * 100);
+
+  const toggleFolderKey = (key: string) => {
+    setSelectedFolders((prev) => {
+      const current = prev.length > 0 ? prev : allFolderKeys;
+      if (current.includes(key)) {
+        if (current.length <= 1) return current; // Keep at least one folder selected
+        return current.filter((k) => k !== key);
+      }
+      return [...current, key];
+    });
+  };
 
   const handleGenerateKey = () => {
     const generated = generateStrongVaultKey();
@@ -157,6 +310,7 @@ export function CloudVaultModal({
     e.preventDefault();
     setLocalError(null);
     setLocalSuccess(null);
+    setLastActionWasSave(false);
 
     const check = validateVaultCredentials(username, secretKey);
     if (!check.valid) {
@@ -169,13 +323,19 @@ export function CloudVaultModal({
       return;
     }
 
+    const isSubsetFolders =
+      hasMultipleFolders && effectiveSelectedFolders.length < allFolderKeys.length;
+
     try {
       await onSaveVault({
         username: check.normalizedUsername,
         secretKey,
-        compactMode,
+        storageMode,
+        skipHeavyMedia,
+        selectedRootFolders: isSubsetFolders ? effectiveSelectedFolders : undefined,
       });
       setUsername(check.normalizedUsername);
+      setLastActionWasSave(true);
       setLocalSuccess(
         `Encrypted and saved persistently under "${check.normalizedUsername}". Unlock it on any device with your key — no expiry.`
       );
@@ -190,6 +350,7 @@ export function CloudVaultModal({
     e.preventDefault();
     setLocalError(null);
     setLocalSuccess(null);
+    setLastActionWasSave(false);
 
     const check = validateVaultCredentials(username, secretKey);
     if (!check.valid) {
@@ -217,6 +378,7 @@ export function CloudVaultModal({
   const handleClearConfirm = async () => {
     setLocalError(null);
     setLocalSuccess(null);
+    setLastActionWasSave(false);
     const check = validateVaultCredentials(username, secretKey);
     if (!check.valid) {
       setLocalError(check.reason || 'Enter username and key to erase vault.');
@@ -255,7 +417,7 @@ export function CloudVaultModal({
                 Zero-Knowledge Cloud Vault
               </h2>
               <p className="text-xs text-[#6B655D] dark:text-[#A39B8E]">
-                Cross-device persistent storage · No login · Never expires
+                Cross-device streaming storage · Up to {formatBytes(MAX_VAULT_CIPHER_BYTES)} · Never expires
               </p>
             </div>
           </div>
@@ -286,6 +448,7 @@ export function CloudVaultModal({
               setTab('save');
               setLocalError(null);
               setLocalSuccess(null);
+              setLastActionWasSave(false);
             }}
             className={`inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
               tab === 'save'
@@ -306,6 +469,7 @@ export function CloudVaultModal({
               setTab('unlock');
               setLocalError(null);
               setLocalSuccess(null);
+              setLastActionWasSave(false);
             }}
             className={`inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
               tab === 'unlock'
@@ -322,7 +486,7 @@ export function CloudVaultModal({
         {localError && (
           <div
             role="alert"
-            className="mt-4 flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300"
+            className="mt-4 flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300 break-words"
           >
             <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
             <span>{localError}</span>
@@ -338,7 +502,7 @@ export function CloudVaultModal({
               <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-[#8C6B32] dark:text-[#C29B57]" />
               <span>{localSuccess}</span>
             </div>
-            {tab === 'save' && username && secretKey && (
+            {lastActionWasSave && tab === 'save' && username && secretKey && (
               <button
                 type="button"
                 onClick={handleCopyShareCard}
@@ -355,11 +519,11 @@ export function CloudVaultModal({
         {busy && progress && (
           <div className="mt-4 rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1E1C19] p-3.5">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="flex items-center gap-2 font-medium text-[#181715] dark:text-[#F4F0E8]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8C6B32] dark:text-[#C29B57]" />
-                {progress.detail}
+              <span className="flex items-center gap-2 font-medium text-[#181715] dark:text-[#F4F0E8] min-w-0">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#8C6B32] dark:text-[#C29B57]" />
+                <span className="truncate">{progress.detail}</span>
               </span>
-              <span className="font-mono tabular-nums text-[#8C6B32] dark:text-[#C29B57]">
+              <span className="font-mono tabular-nums text-[#8C6B32] dark:text-[#C29B57] shrink-0">
                 {progress.percent}%
               </span>
             </div>
@@ -369,29 +533,232 @@ export function CloudVaultModal({
                 style={{ width: `${progress.percent}%` }}
               />
             </div>
+            {progress.phase !== 'finalizing' && (
+              <div className="mt-2 flex justify-end">
+                <button
+                  type="button"
+                  onClick={onCancelOperation}
+                  className="text-[11px] font-medium text-[#6B655D] dark:text-[#A39B8E] hover:text-red-700 dark:hover:text-red-400"
+                >
+                  Cancel transfer
+                </button>
+              </div>
+            )}
           </div>
         )}
 
         {tab === 'save' ? (
           <form onSubmit={handleSaveSubmit} className="mt-5 space-y-4">
-            {/* Workspace Payload Snapshot Info */}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1E1C19] px-3.5 py-2.5 text-xs">
-              <span className="text-[#6B655D] dark:text-[#A39B8E]">
-                Payload:{' '}
-                <strong className="font-mono text-[#181715] dark:text-[#F4F0E8]">
-                  {files.length} files · {slides.length} slides
-                </strong>
-              </span>
-              <span
-                className={`font-mono tabular-nums ${
-                  overHardLimit
-                    ? 'text-red-700 dark:text-red-400 font-medium'
-                    : 'text-[#8C6B32] dark:text-[#C29B57]'
-                }`}
-              >
-                ~{formatBytes(displayedEstimate)} / {formatBytes(MAX_VAULT_CIPHER_BYTES)}
-              </span>
+            {/* Workspace Payload Snapshot & Capacity Meter */}
+            <div className="rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1E1C19] px-3.5 py-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-[#6B655D] dark:text-[#A39B8E]">
+                  Payload:{' '}
+                  <strong className="font-mono text-[#181715] dark:text-[#F4F0E8]">
+                    {activeFiles.length} files · {activeSlideCount} slides
+                  </strong>
+                </span>
+                <span
+                  className={`font-mono tabular-nums ${
+                    overHardLimit
+                      ? 'text-red-700 dark:text-red-400 font-medium'
+                      : nearSparkFreeTier
+                        ? 'text-amber-700 dark:text-amber-400 font-medium'
+                        : 'text-[#8C6B32] dark:text-[#C29B57]'
+                  }`}
+                >
+                  ~{formatBytes(displayedEstimate)} / {formatBytes(MAX_VAULT_CIPHER_BYTES)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#EFE9DD] dark:bg-[#2A2620]">
+                <div
+                  className={`h-full rounded-full transition-all duration-200 ${
+                    overHardLimit
+                      ? 'bg-red-600 dark:bg-red-500'
+                      : nearSparkFreeTier
+                        ? 'bg-amber-600 dark:bg-amber-400'
+                        : 'bg-[#9E7B3E] dark:bg-[#C29B57]'
+                  }`}
+                  style={{ width: `${Math.max(hasWorkspaceContent ? 2 : 0, fillPercent)}%` }}
+                />
+              </div>
+              {nearSparkFreeTier && (
+                <p className="text-[11px] leading-snug text-amber-800 dark:text-amber-300">
+                  Large vault ({formatBytes(displayedEstimate)}). Firebase’s free tier includes 1 GB total database storage — use <strong>Web Photos</strong> or <strong>Compact</strong> mode for faster sync and headroom for future saves.
+                </p>
+              )}
+              {overHardLimit && (
+                <p className="text-[11px] leading-snug text-red-700 dark:text-red-400">
+                  Exceeds the {formatBytes(MAX_VAULT_CIPHER_BYTES)} single-vault ceiling. Switch to <strong>Compact</strong> or <strong>Web Photos</strong>, or split folders across separate vault usernames.
+                </p>
+              )}
             </div>
+
+            {/* Storage Mode Selector */}
+            <div>
+              <p className="text-xs font-medium text-[#181715] dark:text-[#F4F0E8] mb-1.5">
+                Cloud Storage Mode
+              </p>
+              <div
+                role="radiogroup"
+                aria-label="Cloud Storage Mode"
+                className="grid grid-cols-3 gap-2"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={storageMode === 'original'}
+                  disabled={busy}
+                  onClick={() => setStorageMode('original')}
+                  className={`rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                    storageMode === 'original'
+                      ? 'border-[#9E7B3E] dark:border-[#C29B57] bg-[#F3EFE6] dark:bg-[#26221B]'
+                      : 'border-[#E5DFD3] dark:border-[#2C2924] bg-white/70 dark:bg-[#1E1C19]/70 hover:border-[#C8BFA9]'
+                  }`}
+                >
+                  <p className="text-[11px] font-medium text-[#181715] dark:text-[#F4F0E8]">
+                    Original
+                  </p>
+                  <p className="mt-0.5 text-[10px] font-mono text-[#8C6B32] dark:text-[#C29B57]">
+                    {formatBytes(sizeBreakdown.originalTotal)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] leading-tight text-[#6B655D] dark:text-[#A39B8E]">
+                    Full files + backups
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={storageMode === 'compact'}
+                  disabled={busy}
+                  onClick={() => setStorageMode('compact')}
+                  className={`rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                    storageMode === 'compact'
+                      ? 'border-[#9E7B3E] dark:border-[#C29B57] bg-[#F3EFE6] dark:bg-[#26221B]'
+                      : 'border-[#E5DFD3] dark:border-[#2C2924] bg-white/70 dark:bg-[#1E1C19]/70 hover:border-[#C8BFA9]'
+                  }`}
+                >
+                  <p className="text-[11px] font-medium text-[#181715] dark:text-[#F4F0E8]">
+                    Compact
+                  </p>
+                  <p className="mt-0.5 text-[10px] font-mono text-[#8C6B32] dark:text-[#C29B57]">
+                    {formatBytes(sizeBreakdown.compactTotal)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] leading-tight text-[#6B655D] dark:text-[#A39B8E]">
+                    {sizeBreakdown.backupBytes > 0
+                      ? `Saves ${formatBytes(sizeBreakdown.backupBytes)}`
+                      : 'Skips undo copies'}
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={storageMode === 'optimized'}
+                  disabled={busy}
+                  onClick={() => setStorageMode('optimized')}
+                  className={`rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                    storageMode === 'optimized'
+                      ? 'border-[#9E7B3E] dark:border-[#C29B57] bg-[#F3EFE6] dark:bg-[#26221B]'
+                      : 'border-[#E5DFD3] dark:border-[#2C2924] bg-white/70 dark:bg-[#1E1C19]/70 hover:border-[#C8BFA9]'
+                  }`}
+                >
+                  <p className="inline-flex items-center gap-1 text-[11px] font-medium text-[#181715] dark:text-[#F4F0E8]">
+                    <Sparkles className="h-2.5 w-2.5 text-[#8C6B32] dark:text-[#C29B57]" />
+                    Web Photos
+                  </p>
+                  <p className="mt-0.5 text-[10px] font-mono text-[#8C6B32] dark:text-[#C29B57]">
+                    ~{formatBytes(sizeBreakdown.optimizedEstTotal)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] leading-tight text-[#6B655D] dark:text-[#A39B8E]">
+                    1920px crisp sync
+                  </p>
+                </button>
+              </div>
+              {storageMode === 'optimized' && sizeBreakdown.optimizablePhotoCount > 0 && (
+                <p className="mt-1.5 text-[11px] text-[#6B655D] dark:text-[#A39B8E]">
+                  Compresses cloud copies of {sizeBreakdown.optimizablePhotoCount} photo(s) to 1920px WebP/JPEG without altering your local originals.
+                </p>
+              )}
+            </div>
+
+            {/* Optional Folder Picker when multiple ZIP archives/folders exist */}
+            {hasMultipleFolders && (
+              <div className="rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white/70 dark:bg-[#1E1C19]/70 overflow-hidden">
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-expanded={folderPickerOpen}
+                  onClick={() => setFolderPickerOpen((o) => !o)}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-xs text-[#181715] dark:text-[#F4F0E8] hover:bg-[#F3EFE6]/70 dark:hover:bg-[#26221B]/60"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Folder className="h-3.5 w-3.5 text-[#8C6B32] dark:text-[#C29B57]" />
+                    Folders included ({effectiveSelectedFolders.length} of {allFolderKeys.length})
+                  </span>
+                  {folderPickerOpen ? (
+                    <ChevronUp className="h-3.5 w-3.5 text-[#6B655D]" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 text-[#6B655D]" />
+                  )}
+                </button>
+                {folderPickerOpen && (
+                  <div className="border-t border-[#E5DFD3] dark:border-[#2C2924] px-3 py-2 max-h-36 overflow-y-auto space-y-1.5">
+                    {rootFolderGroups.map((group) => {
+                      const checked = effectiveSelectedFolders.includes(group.key);
+                      return (
+                        <label
+                          key={group.key || '__root__'}
+                          className="flex items-center justify-between gap-2 text-xs cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={busy}
+                              onChange={() => toggleFolderKey(group.key)}
+                              className="rounded border-[#D8D0C2] accent-[#9E7B3E]"
+                            />
+                            <span className="truncate text-[#181715] dark:text-[#F4F0E8]">
+                              {group.label}
+                            </span>
+                            <span className="text-[10px] text-[#6B655D] dark:text-[#A39B8E] shrink-0">
+                              ({group.count})
+                            </span>
+                          </span>
+                          <span className="font-mono text-[10px] text-[#6B655D] dark:text-[#A39B8E] shrink-0">
+                            {formatBytes(group.bytes)}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Optional Heavy Video/Audio Skip (shown only when >50 MB non-image files exist) */}
+            {heavyMediaStats.count > 0 && (
+              <label className="flex items-start gap-2.5 rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white/70 dark:bg-[#1E1C19]/70 px-3 py-2 text-xs cursor-pointer">
+                <input
+                  id="vault-skip-heavy"
+                  type="checkbox"
+                  checked={skipHeavyMedia}
+                  disabled={busy}
+                  onChange={(e) => setSkipHeavyMedia(e.target.checked)}
+                  className="mt-0.5 rounded border-[#D8D0C2] accent-[#9E7B3E]"
+                />
+                <span className="text-[#6B655D] dark:text-[#A39B8E] leading-relaxed">
+                  Skip {heavyMediaStats.count} non-image media file(s) over{' '}
+                  {Math.round(COMPACT_HEAVY_FILE_BYTES / (1024 * 1024))} MB (saves{' '}
+                  <strong className="font-mono text-[#181715] dark:text-[#F4F0E8]">
+                    {formatBytes(heavyMediaStats.bytes)}
+                  </strong>
+                  ).
+                </span>
+              </label>
+            )}
 
             <div>
               <label
@@ -469,27 +836,10 @@ export function CloudVaultModal({
               </div>
             </div>
 
-            <label className="flex items-start gap-2.5 rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white/70 dark:bg-[#1E1C19]/70 px-3 py-2.5 text-xs cursor-pointer">
-              <input
-                id="vault-compact-mode"
-                type="checkbox"
-                checked={compactMode}
-                disabled={busy}
-                onChange={(e) => setCompactMode(e.target.checked)}
-                className="mt-0.5 rounded border-[#D8D0C2] accent-[#9E7B3E]"
-              />
-              <span className="text-[#6B655D] dark:text-[#A39B8E] leading-relaxed">
-                <strong className="text-[#181715] dark:text-[#F4F0E8]">Compact Cloud Mode</strong>{' '}
-                — skips unenhanced pixel backups &amp; media files over{' '}
-                {Math.round(COMPACT_HEAVY_FILE_BYTES / (1024 * 1024))} MB so larger workspaces fit
-                inside the {formatBytes(MAX_VAULT_CIPHER_BYTES)} cloud limit.
-              </span>
-            </label>
-
             <div className="flex items-start gap-2 text-[11px] leading-relaxed text-[#6B655D] dark:text-[#A39B8E]">
               <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#8C6B32] dark:text-[#C29B57]" />
               <span>
-                Files are encrypted locally with AES-256-GCM before leaving your browser and stored persistently with no expiry. Nobody can overwrite this username without the matching key.
+                Stream-encrypted slice by slice locally with AES-256-GCM before upload. Nobody can decrypt or overwrite this username without the matching key.
               </span>
             </div>
 

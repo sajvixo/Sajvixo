@@ -1,4 +1,5 @@
 import {
+  Bytes,
   doc,
   getDoc,
   serverTimestamp,
@@ -6,6 +7,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
   AspectRatio,
@@ -14,28 +16,51 @@ import type {
   SlideshowTemplateId,
   WorkspaceFile,
 } from '../types/workspace';
-import { getMimeType } from './archiveSecurity';
+import { formatBytes, getMimeType } from './archiveSecurity';
 import {
+  base64ToUint8,
+  createVaultV2StreamPlan,
   decryptVaultMeta,
   decryptVaultPayload,
+  decryptVaultV2Chunk,
+  deriveVaultAesKey,
   deriveVaultId,
   deriveWriteProof,
-  encryptVaultPayload,
+  encryptVaultMetaWithKey,
+  encryptVaultV2Chunk,
   MAX_VAULT_CHUNKS,
   MAX_VAULT_CIPHER_BYTES,
   normalizeVaultUsername,
+  randomBytes,
   randomHex,
   sha256Hex,
+  uint8ToBase64,
   validateVaultCredentials,
+  VaultV2StreamAssembler,
   type VaultSummaryMeta,
+  type VaultWorkspaceFileEntry,
   type VaultWorkspaceSnapshot,
 } from './cryptoVault';
+import { optimizeImageForCloud } from './imageEnhance';
 
-const CHUNKS_PER_BATCH = 6;
-export const COMPACT_HEAVY_FILE_BYTES = 15 * 1024 * 1024;
+// 4 * 900 KB raw (~4.8 MB JSON wire payload) stays comfortably under Firestore's 10 MiB batch RPC limit
+const CHUNKS_PER_BATCH = 4;
+const DOWNLOAD_PARALLEL = 6;
+const FIRESTORE_MAX_CIPHER_BYTES = 1_650_000_000;
+
+export const COMPACT_HEAVY_FILE_BYTES = 50 * 1024 * 1024; // 50 MB optional skip for huge videos/audio
+
+export type CloudStorageMode = 'original' | 'compact' | 'optimized';
 
 export interface CloudVaultProgress {
-  phase: 'packing' | 'encrypting' | 'uploading' | 'downloading' | 'decrypting' | 'finalizing';
+  phase:
+    | 'optimizing'
+    | 'packing'
+    | 'encrypting'
+    | 'uploading'
+    | 'downloading'
+    | 'decrypting'
+    | 'finalizing';
   percent: number;
   detail: string;
 }
@@ -47,6 +72,8 @@ export interface SaveCloudVaultResult {
   chunkCount: number;
   totalCipherBytes: number;
   skippedHeavyFiles: number;
+  optimizedImagesCount: number;
+  savedOptimizationBytes: number;
 }
 
 export interface LoadCloudVaultResult {
@@ -94,6 +121,48 @@ function isPermissionDeniedError(err: unknown): boolean {
   return msg.includes('permission_denied') || msg.includes('missing or insufficient permissions');
 }
 
+function formatQuotaErrorIfApplicable(err: unknown): Error | null {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  if (lower.includes('free daily read units per project')) {
+    const upgradeUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+    return new Error(
+      `Firestore daily free-tier read quota reached. Quota resets tomorrow, or you can upgrade your database here: ${upgradeUrl}`
+    );
+  }
+  if (
+    lower.includes('resource-exhausted') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota exceeded')
+  ) {
+    return new Error(
+      'Cloud database quota exceeded (Firebase free tier includes 1 GB total storage and daily read/write limits that reset tomorrow). Try Web-Optimized Photos mode or select fewer folders.'
+    );
+  }
+  return null;
+}
+
+export function getRootFolderForFile(file: Pick<WorkspaceFile, 'folderPath'>): string {
+  if (!file.folderPath) return '';
+  const idx = file.folderPath.indexOf('/');
+  return idx === -1 ? file.folderPath : file.folderPath.slice(0, idx);
+}
+
+function filterFilesByFolders(
+  files: WorkspaceFile[],
+  selectedRootFolders?: string[]
+): WorkspaceFile[] {
+  if (!selectedRootFolders) return files;
+  const allowed = new Set(selectedRootFolders);
+  return files.filter((f) => allowed.has(getRootFolderForFile(f)));
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error('Cloud Vault operation was cancelled. Your previous saved vault is untouched.');
+  }
+}
+
 export function buildVaultSnapshotFromState(params: {
   files: WorkspaceFile[];
   explicitFolders: string[];
@@ -103,25 +172,64 @@ export function buildVaultSnapshotFromState(params: {
   musicVolume: number;
   slides: SlideItem[];
   audioTrack: AudioTrack | null;
-  compactMode: boolean;
+  storageMode: CloudStorageMode;
+  skipHeavyMedia?: boolean;
+  selectedRootFolders?: string[];
+  preparedEntries?: VaultWorkspaceFileEntry[];
 }): {
   snapshot: VaultWorkspaceSnapshot;
   summaryMeta: VaultSummaryMeta;
   skippedHeavyFiles: number;
 } {
   let skippedHeavyFiles = 0;
+  const folderScoped = filterFilesByFolders(params.files, params.selectedRootFolders);
 
-  const eligibleFiles = params.files.filter((f) => {
-    if (params.compactMode && f.category !== 'image' && f.size > COMPACT_HEAVY_FILE_BYTES) {
+  const eligibleFiles = folderScoped.filter((f) => {
+    if (params.skipHeavyMedia && f.category !== 'image' && f.size > COMPACT_HEAVY_FILE_BYTES) {
       skippedHeavyFiles += 1;
       return false;
     }
     return true;
   });
 
+  const includeOriginals = params.storageMode === 'original';
+
+  const fileEntries: VaultWorkspaceFileEntry[] =
+    params.preparedEntries ??
+    eligibleFiles.map((f) => ({
+      meta: {
+        id: f.id,
+        name: f.name,
+        path: f.path,
+        folderPath: f.folderPath,
+        extension: f.extension,
+        size: f.data.byteLength,
+        compressedSize: f.compressedSize,
+        category: f.category,
+        mimeType: f.mimeType,
+        lastModified: f.lastModified,
+        enhancedPreset: f.enhancedPreset,
+        originalSize: includeOriginals ? f.originalSize : undefined,
+        dataByteLength: f.data.byteLength,
+        originalByteLength: includeOriginals && f.originalData ? f.originalData.byteLength : 0,
+      },
+      data: f.data,
+      originalData: includeOriginals ? f.originalData : undefined,
+    }));
+
+  const eligibleIds = new Set(fileEntries.map((e) => e.meta.id));
+  const includedSlides = params.slides.filter((s) => eligibleIds.has(s.fileId));
+
+  const includedFolders = params.selectedRootFolders
+    ? params.explicitFolders.filter((folder) => {
+        const root = folder.includes('/') ? folder.slice(0, folder.indexOf('/')) : folder;
+        return params.selectedRootFolders!.includes(root);
+      })
+    : params.explicitFolders;
+
   const includedAudio =
     params.audioTrack?.data &&
-    (!params.compactMode || params.audioTrack.size <= COMPACT_HEAVY_FILE_BYTES)
+    (!params.skipHeavyMedia || params.audioTrack.size <= COMPACT_HEAVY_FILE_BYTES)
       ? {
           name: params.audioTrack.name,
           mimeType: params.audioTrack.mimeType,
@@ -130,39 +238,21 @@ export function buildVaultSnapshotFromState(params: {
         }
       : undefined;
 
-  const totalPlainBytes = eligibleFiles.reduce((acc, f) => acc + f.data.byteLength, 0);
+  const totalPlainBytes = fileEntries.reduce(
+    (acc, entry) => acc + entry.data.byteLength + (entry.originalData?.byteLength ?? 0),
+    0
+  );
 
   const snapshot: VaultWorkspaceSnapshot = {
     version: 1,
-    explicitFolders: params.explicitFolders,
-    files: eligibleFiles.map((f) => ({
-      meta: {
-        id: f.id,
-        name: f.name,
-        path: f.path,
-        folderPath: f.folderPath,
-        extension: f.extension,
-        size: f.size,
-        compressedSize: f.compressedSize,
-        category: f.category,
-        mimeType: f.mimeType,
-        lastModified: f.lastModified,
-        enhancedPreset: f.enhancedPreset,
-        originalSize: f.originalSize,
-        dataByteLength: f.data.byteLength,
-        // In compact mode, omit original unenhanced pixel backups to fit way more images in cloud
-        originalByteLength:
-          !params.compactMode && f.originalData ? f.originalData.byteLength : 0,
-      },
-      data: f.data,
-      originalData: params.compactMode ? undefined : f.originalData,
-    })),
+    explicitFolders: includedFolders,
+    files: fileEntries,
     studio: {
       title: params.studioTitle,
       templateId: params.studioTemplateId,
       aspectRatio: params.aspectRatio,
       musicVolume: params.musicVolume,
-      slides: params.slides.map((s) => ({
+      slides: includedSlides.map((s) => ({
         id: s.id,
         fileId: s.fileId,
         name: s.name,
@@ -178,13 +268,13 @@ export function buildVaultSnapshotFromState(params: {
   };
 
   const summaryMeta: VaultSummaryMeta = {
-    fileCount: eligibleFiles.length,
-    folderCount: params.explicitFolders.length,
-    slideCount: params.slides.length,
+    fileCount: fileEntries.length,
+    folderCount: includedFolders.length,
+    slideCount: includedSlides.length,
     totalPlainBytes,
     studioTitle: params.studioTitle,
     savedAt: Date.now(),
-    compactMode: params.compactMode,
+    compactMode: params.storageMode !== 'original',
   };
 
   return { snapshot, summaryMeta, skippedHeavyFiles };
@@ -201,7 +291,10 @@ export async function saveWorkspaceToCloudVault(params: {
   musicVolume: number;
   slides: SlideItem[];
   audioTrack: AudioTrack | null;
-  compactMode: boolean;
+  storageMode: CloudStorageMode;
+  skipHeavyMedia?: boolean;
+  selectedRootFolders?: string[];
+  signal?: AbortSignal;
   onProgress?: (p: CloudVaultProgress) => void;
 }): Promise<SaveCloudVaultResult> {
   const check = validateVaultCredentials(params.username, params.secretKey);
@@ -209,30 +302,130 @@ export async function saveWorkspaceToCloudVault(params: {
     throw new Error(check.reason || 'Invalid vault credentials.');
   }
 
+  throwIfAborted(params.signal);
+
+  const folderScoped = filterFilesByFolders(params.files, params.selectedRootFolders);
+  const eligibleFiles = folderScoped.filter(
+    (f) => !(params.skipHeavyMedia && f.category !== 'image' && f.size > COMPACT_HEAVY_FILE_BYTES)
+  );
+
+  let preparedEntries: VaultWorkspaceFileEntry[] | undefined;
+  let optimizedImagesCount = 0;
+  let savedOptimizationBytes = 0;
+
+  if (params.storageMode === 'optimized') {
+    const entries: VaultWorkspaceFileEntry[] = [];
+    const totalImages = eligibleFiles.filter((f) => f.category === 'image').length;
+    let processedImages = 0;
+
+    for (const f of eligibleFiles) {
+      throwIfAborted(params.signal);
+
+      if (f.category === 'image') {
+        processedImages += 1;
+        const pct = 3 + Math.round((processedImages / Math.max(1, totalImages)) * 18);
+        params.onProgress?.({
+          phase: 'optimizing',
+          percent: pct,
+          detail: `Optimizing photo ${processedImages} of ${totalImages}${
+            savedOptimizationBytes > 0 ? ` · saved ${formatBytes(savedOptimizationBytes)}` : ''
+          }...`,
+        });
+
+        const opt = await optimizeImageForCloud(f.data, f.mimeType);
+        if (opt.optimized) {
+          optimizedImagesCount += 1;
+          savedOptimizationBytes += f.data.byteLength - opt.data.byteLength;
+        }
+        entries.push({
+          meta: {
+            id: f.id,
+            name: f.name,
+            path: f.path,
+            folderPath: f.folderPath,
+            extension: f.extension,
+            size: opt.data.byteLength,
+            compressedSize: f.compressedSize,
+            category: f.category,
+            mimeType: opt.mimeType,
+            lastModified: f.lastModified,
+            enhancedPreset: f.enhancedPreset,
+            dataByteLength: opt.data.byteLength,
+            originalByteLength: 0,
+          },
+          data: opt.data,
+          originalData: undefined,
+        });
+      } else {
+        entries.push({
+          meta: {
+            id: f.id,
+            name: f.name,
+            path: f.path,
+            folderPath: f.folderPath,
+            extension: f.extension,
+            size: f.data.byteLength,
+            compressedSize: f.compressedSize,
+            category: f.category,
+            mimeType: f.mimeType,
+            lastModified: f.lastModified,
+            dataByteLength: f.data.byteLength,
+            originalByteLength: 0,
+          },
+          data: f.data,
+          originalData: undefined,
+        });
+      }
+    }
+    preparedEntries = entries;
+  }
+
   params.onProgress?.({
     phase: 'packing',
-    percent: 10,
-    detail: 'Compressing workspace files and studio project...',
+    percent: params.storageMode === 'optimized' ? 23 : 8,
+    detail: 'Indexing streaming workspace layout...',
   });
 
-  const { snapshot, summaryMeta, skippedHeavyFiles } = buildVaultSnapshotFromState(params);
+  const { snapshot, summaryMeta, skippedHeavyFiles } = buildVaultSnapshotFromState({
+    ...params,
+    preparedEntries,
+  });
+
+  if (snapshot.files.length === 0 && snapshot.studio.slides.length === 0) {
+    throw new Error('No files match your selected folders/filters. Select at least one file.');
+  }
+
+  const plan = createVaultV2StreamPlan(snapshot);
+
+  if (
+    plan.totalPlainBytes > MAX_VAULT_CIPHER_BYTES ||
+    plan.maxCipherBytes > FIRESTORE_MAX_CIPHER_BYTES ||
+    plan.chunkCount > MAX_VAULT_CHUNKS
+  ) {
+    throw new Error(
+      `Payload is ${formatBytes(plan.totalPlainBytes)}, which exceeds the ${formatBytes(MAX_VAULT_CIPHER_BYTES)} Cloud Vault limit. Switch to Web-Optimized Photos, Compact mode, or upload folders across separate vaults.`
+    );
+  }
+
+  throwIfAborted(params.signal);
 
   params.onProgress?.({
     phase: 'encrypting',
-    percent: 24,
-    detail: 'Encrypting locally with AES-256-GCM...',
+    percent: params.storageMode === 'optimized' ? 27 : 14,
+    detail: 'Deriving AES-256-GCM encryption key locally...',
   });
 
-  const encrypted = await encryptVaultPayload(snapshot, summaryMeta, params.secretKey);
+  const kdfSaltBytes = randomBytes(16);
+  const metaIvBytes = randomBytes(12);
+  const dataIvBytes = randomBytes(12);
+  const kdfSaltB64 = uint8ToBase64(kdfSaltBytes);
+  const metaIvB64 = uint8ToBase64(metaIvBytes);
+  const dataIvB64 = uint8ToBase64(dataIvBytes);
 
-  if (
-    encrypted.totalCipherBytes > MAX_VAULT_CIPHER_BYTES ||
-    encrypted.chunksB64.length > MAX_VAULT_CHUNKS
-  ) {
-    throw new Error(
-      `Packed encrypted size is ${(encrypted.totalCipherBytes / (1024 * 1024)).toFixed(1)} MB, which exceeds the ${(MAX_VAULT_CIPHER_BYTES / (1024 * 1024)).toFixed(0)} MB Cloud Vault limit. Enable Compact Mode or remove oversized media files before saving.`
-    );
-  }
+  const aesKey = await deriveVaultAesKey(params.secretKey, kdfSaltBytes);
+  const wrappedMetaB64 = await encryptVaultMetaWithKey(summaryMeta, aesKey, metaIvBytes);
+
+  throwIfAborted(params.signal);
 
   const vaultId = await deriveVaultId(check.normalizedUsername);
   const vaultPath = `vaults/${vaultId}`;
@@ -245,10 +438,12 @@ export async function saveWorkspaceToCloudVault(params: {
       existingHeader = existingSnap.data() as FirestoreVaultHeaderDoc;
     }
   } catch (err) {
+    const quotaErr = formatQuotaErrorIfApplicable(err);
+    if (quotaErr) throw quotaErr;
     handleFirestoreError(err, OperationType.GET, vaultPath);
   }
 
-  const pendingRevision = `rev_${randomHex(10)}`;
+  const pendingRevision = `rev2_${randomHex(10)}`;
   const batchToken = randomHex(24);
   const pendingBatchTokenHash = await sha256Hex(batchToken);
 
@@ -258,7 +453,7 @@ export async function saveWorkspaceToCloudVault(params: {
 
   params.onProgress?.({
     phase: 'uploading',
-    percent: 38,
+    percent: params.storageMode === 'optimized' ? 30 : 20,
     detail: 'Authenticating vault ownership...',
   });
 
@@ -279,17 +474,19 @@ export async function saveWorkspaceToCloudVault(params: {
         chunkCount: 0,
         totalCipherBytes: 0,
         pendingRevision,
-        pendingChunkCount: encrypted.chunksB64.length,
+        pendingChunkCount: plan.chunkCount,
         pendingBatchTokenHash,
-        pendingKdfSalt: encrypted.kdfSalt,
-        pendingMetaIv: encrypted.metaIv,
-        pendingWrappedMeta: encrypted.wrappedMeta,
-        pendingDataIv: encrypted.dataIv,
-        pendingTotalCipherBytes: encrypted.totalCipherBytes,
+        pendingKdfSalt: kdfSaltB64,
+        pendingMetaIv: metaIvB64,
+        pendingWrappedMeta: wrappedMetaB64,
+        pendingDataIv: dataIvB64,
+        pendingTotalCipherBytes: plan.maxCipherBytes,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
+      const quotaErr = formatQuotaErrorIfApplicable(err);
+      if (quotaErr) throw quotaErr;
       handleFirestoreError(err, OperationType.CREATE, vaultPath);
     }
   } else {
@@ -305,13 +502,13 @@ export async function saveWorkspaceToCloudVault(params: {
         lastWriteProof,
         status: 'pending',
         pendingRevision,
-        pendingChunkCount: encrypted.chunksB64.length,
+        pendingChunkCount: plan.chunkCount,
         pendingBatchTokenHash,
-        pendingKdfSalt: encrypted.kdfSalt,
-        pendingMetaIv: encrypted.metaIv,
-        pendingWrappedMeta: encrypted.wrappedMeta,
-        pendingDataIv: encrypted.dataIv,
-        pendingTotalCipherBytes: encrypted.totalCipherBytes,
+        pendingKdfSalt: kdfSaltB64,
+        pendingMetaIv: metaIvB64,
+        pendingWrappedMeta: wrappedMetaB64,
+        pendingDataIv: dataIvB64,
+        pendingTotalCipherBytes: plan.maxCipherBytes,
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
@@ -320,44 +517,84 @@ export async function saveWorkspaceToCloudVault(params: {
           'This vault username is already claimed with a different encryption key. Enter its original key to overwrite, or pick a new username.'
         );
       }
+      const quotaErr = formatQuotaErrorIfApplicable(err);
+      if (quotaErr) throw quotaErr;
       handleFirestoreError(err, OperationType.UPDATE, vaultPath);
     }
   }
 
-  const totalChunks = encrypted.chunksB64.length;
+  const totalChunks = plan.chunkCount;
+  const uploadBasePct = params.storageMode === 'optimized' ? 32 : 22;
+  const uploadSpanPct = 94 - uploadBasePct;
+  let actualCipherBytes = 0;
+  let uploadedPlainBytes = 0;
+
   for (let start = 0; start < totalChunks; start += CHUNKS_PER_BATCH) {
+    throwIfAborted(params.signal);
+
     const end = Math.min(start + CHUNKS_PER_BATCH, totalChunks);
+    const indices = Array.from({ length: end - start }, (_, i) => start + i);
+
+    const encryptedBatch = await Promise.all(
+      indices.map(async (idx) => {
+        const rawSlice = plan.readChunk(idx);
+        const cipherBytes = await encryptVaultV2Chunk({
+          aesKey,
+          baseIv: dataIvBytes,
+          rawSlice,
+          vaultId,
+          revision: pendingRevision,
+          index: idx,
+          totalChunks,
+        });
+        return { idx, rawLen: rawSlice.byteLength, cipherBytes };
+      })
+    );
+
     const batch = writeBatch(db);
-    for (let idx = start; idx < end; idx++) {
-      const chunkId = `${pendingRevision}_${idx}`;
+    let batchPlain = 0;
+    let batchCipher = 0;
+    for (const item of encryptedBatch) {
+      const chunkId = `${pendingRevision}_${item.idx}`;
       const chunkRef = doc(db, 'vaults', vaultId, 'chunks', chunkId);
       batch.set(chunkRef, {
         vaultId,
         revision: pendingRevision,
-        index: idx,
-        dataB64: encrypted.chunksB64[idx],
+        index: item.idx,
+        dataBytes: Bytes.fromUint8Array(item.cipherBytes),
         batchToken,
         createdAt: serverTimestamp(),
       });
+      batchPlain += item.rawLen;
+      batchCipher += item.cipherBytes.byteLength;
     }
 
-    const pct = 42 + Math.round((end / totalChunks) * 46);
+    const pct = uploadBasePct + Math.round((end / totalChunks) * uploadSpanPct);
     params.onProgress?.({
       phase: 'uploading',
       percent: pct,
-      detail: `Uploading encrypted slice ${end} of ${totalChunks}...`,
+      detail: `Uploading encrypted slice ${end} of ${totalChunks} (${formatBytes(
+        uploadedPlainBytes + batchPlain
+      )} / ${formatBytes(plan.totalPlainBytes)})...`,
     });
 
     try {
       await batch.commit();
     } catch (err) {
+      const quotaErr = formatQuotaErrorIfApplicable(err);
+      if (quotaErr) throw quotaErr;
       handleFirestoreError(err, OperationType.WRITE, `${vaultPath}/chunks`);
     }
+
+    uploadedPlainBytes += batchPlain;
+    actualCipherBytes += batchCipher;
   }
+
+  throwIfAborted(params.signal);
 
   params.onProgress?.({
     phase: 'finalizing',
-    percent: 94,
+    percent: 96,
     detail: 'Committing atomic vault revision...',
   });
 
@@ -371,13 +608,13 @@ export async function saveWorkspaceToCloudVault(params: {
       writeProofHash: finalWriteProofHash,
       lastWriteProof: stageWriteProof,
       status: 'active',
-      kdfSalt: encrypted.kdfSalt,
-      metaIv: encrypted.metaIv,
-      wrappedMeta: encrypted.wrappedMeta,
-      dataIv: encrypted.dataIv,
+      kdfSalt: kdfSaltB64,
+      metaIv: metaIvB64,
+      wrappedMeta: wrappedMetaB64,
+      dataIv: dataIvB64,
       activeRevision: pendingRevision,
       chunkCount: totalChunks,
-      totalCipherBytes: encrypted.totalCipherBytes,
+      totalCipherBytes: actualCipherBytes,
       pendingRevision: '',
       pendingChunkCount: 0,
       pendingBatchTokenHash: '',
@@ -389,6 +626,8 @@ export async function saveWorkspaceToCloudVault(params: {
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
+    const quotaErr = formatQuotaErrorIfApplicable(err);
+    if (quotaErr) throw quotaErr;
     handleFirestoreError(err, OperationType.UPDATE, vaultPath);
   }
 
@@ -403,14 +642,30 @@ export async function saveWorkspaceToCloudVault(params: {
     normalizedUsername: check.normalizedUsername,
     meta: summaryMeta,
     chunkCount: totalChunks,
-    totalCipherBytes: encrypted.totalCipherBytes,
+    totalCipherBytes: actualCipherBytes,
     skippedHeavyFiles,
+    optimizedImagesCount,
+    savedOptimizationBytes,
   };
+}
+
+function toExactUint8Array(value: unknown): Uint8Array | null {
+  if (value instanceof Bytes) {
+    return value.toUint8Array();
+  }
+  if (value && typeof (value as { toUint8Array?: unknown }).toUint8Array === 'function') {
+    return (value as { toUint8Array: () => Uint8Array }).toUint8Array();
+  }
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  return null;
 }
 
 export async function loadWorkspaceFromCloudVault(params: {
   username: string;
   secretKey: string;
+  signal?: AbortSignal;
   onProgress?: (p: CloudVaultProgress) => void;
 }): Promise<LoadCloudVaultResult> {
   const check = validateVaultCredentials(params.username, params.secretKey);
@@ -418,13 +673,15 @@ export async function loadWorkspaceFromCloudVault(params: {
     throw new Error(check.reason || 'Invalid vault credentials.');
   }
 
+  throwIfAborted(params.signal);
+
   const vaultId = await deriveVaultId(check.normalizedUsername);
   const vaultPath = `vaults/${vaultId}`;
   const vaultRef = doc(db, 'vaults', vaultId);
 
   params.onProgress?.({
     phase: 'downloading',
-    percent: 12,
+    percent: 8,
     detail: 'Locating encrypted cloud vault...',
   });
 
@@ -435,6 +692,8 @@ export async function loadWorkspaceFromCloudVault(params: {
       header = snap.data() as FirestoreVaultHeaderDoc;
     }
   } catch (err) {
+    const quotaErr = formatQuotaErrorIfApplicable(err);
+    if (quotaErr) throw quotaErr;
     handleFirestoreError(err, OperationType.GET, vaultPath);
   }
 
@@ -442,8 +701,9 @@ export async function loadWorkspaceFromCloudVault(params: {
     throw new Error('No active cloud vault was found for this username.');
   }
 
+  let verifiedMeta: VaultSummaryMeta;
   try {
-    await decryptVaultMeta(
+    verifiedMeta = await decryptVaultMeta(
       {
         kdfSalt: header.kdfSalt,
         metaIv: header.metaIv,
@@ -455,69 +715,155 @@ export async function loadWorkspaceFromCloudVault(params: {
     throw new Error('Incorrect encryption key for this cloud vault.');
   }
 
-  const chunksB64: string[] = new Array(header.chunkCount);
-  const DOWNLOAD_PARALLEL = 8;
+  throwIfAborted(params.signal);
 
-  for (let start = 0; start < header.chunkCount; start += DOWNLOAD_PARALLEL) {
-    const end = Math.min(start + DOWNLOAD_PARALLEL, header.chunkCount);
-    const indices = Array.from({ length: end - start }, (_, i) => start + i);
+  const isStreamingV2 = header.activeRevision.startsWith('rev2_');
+  let restoredSnapshot: VaultWorkspaceSnapshot;
 
-    const snaps = await Promise.all(
-      indices.map(async (idx) => {
-        const chunkId = `${header!.activeRevision}_${idx}`;
-        const chunkPath = `${vaultPath}/chunks/${chunkId}`;
-        try {
-          return await getDoc(doc(db, 'vaults', vaultId, 'chunks', chunkId));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.GET, chunkPath);
-        }
-      })
-    );
+  if (isStreamingV2) {
+    const kdfSaltBytes = base64ToUint8(header.kdfSalt);
+    const dataIvBytes = base64ToUint8(header.dataIv);
+    const aesKey = await deriveVaultAesKey(params.secretKey, kdfSaltBytes);
+    const assembler = new VaultV2StreamAssembler();
+    const totalChunks = header.chunkCount;
 
-    for (let k = 0; k < snaps.length; k++) {
-      const snap = snaps[k];
-      if (!snap || !snap.exists()) {
-        throw new Error(`Missing encrypted chunk ${start + k} in vault revision.`);
+    for (let start = 0; start < totalChunks; start += DOWNLOAD_PARALLEL) {
+      throwIfAborted(params.signal);
+
+      const end = Math.min(start + DOWNLOAD_PARALLEL, totalChunks);
+      const indices = Array.from({ length: end - start }, (_, i) => start + i);
+
+      const decryptedWindow = await Promise.all(
+        indices.map(async (idx) => {
+          const chunkId = `${header!.activeRevision}_${idx}`;
+          const chunkPath = `${vaultPath}/chunks/${chunkId}`;
+          let snap;
+          try {
+            snap = await getDoc(doc(db, 'vaults', vaultId, 'chunks', chunkId));
+          } catch (err) {
+            const quotaErr = formatQuotaErrorIfApplicable(err);
+            if (quotaErr) throw quotaErr;
+            handleFirestoreError(err, OperationType.GET, chunkPath);
+          }
+          if (!snap || !snap.exists()) {
+            throw new Error(`Missing encrypted slice ${idx} in vault revision.`);
+          }
+          const rawData = snap.data() as { dataBytes?: unknown; dataB64?: string };
+          const cipherBytes =
+            toExactUint8Array(rawData.dataBytes) ??
+            (typeof rawData.dataB64 === 'string' ? base64ToUint8(rawData.dataB64) : null);
+          if (!cipherBytes) {
+            throw new Error(`Corrupted encrypted slice ${idx} in vault revision.`);
+          }
+          try {
+            return await decryptVaultV2Chunk({
+              aesKey,
+              baseIv: dataIvBytes,
+              cipherBytes,
+              vaultId,
+              revision: header!.activeRevision,
+              index: idx,
+              totalChunks,
+            });
+          } catch {
+            throw new Error(
+              `Failed to authenticate slice ${idx}. Key mismatch or corrupted chunk.`
+            );
+          }
+        })
+      );
+
+      for (const plainSlice of decryptedWindow) {
+        assembler.push(plainSlice);
       }
-      chunksB64[start + k] = (snap.data() as { dataB64: string }).dataB64;
+
+      const pct = 15 + Math.round((end / totalChunks) * 80);
+      params.onProgress?.({
+        phase: 'downloading',
+        percent: pct,
+        detail: `Downloaded & decrypted slice ${end} of ${totalChunks}...`,
+      });
     }
 
-    const pct = 20 + Math.round((end / header.chunkCount) * 58);
     params.onProgress?.({
-      phase: 'downloading',
-      percent: pct,
-      detail: `Downloaded encrypted slice ${end} of ${header.chunkCount}...`,
+      phase: 'decrypting',
+      percent: 97,
+      detail: 'Finalizing workspace files...',
     });
-  }
 
-  params.onProgress?.({
-    phase: 'decrypting',
-    percent: 88,
-    detail: 'Decrypting and unpacking files locally...',
-  });
+    restoredSnapshot = assembler.finish();
+  } else {
+    // Legacy v1 (monolithic zlib + AES-GCM stored in base64 chunks) backward compatibility
+    const chunksB64: string[] = new Array(header.chunkCount);
+    for (let start = 0; start < header.chunkCount; start += DOWNLOAD_PARALLEL) {
+      throwIfAborted(params.signal);
 
-  let decrypted: { meta: VaultSummaryMeta; snapshot: VaultWorkspaceSnapshot };
-  try {
-    decrypted = await decryptVaultPayload(
-      {
-        kdfSalt: header.kdfSalt,
-        metaIv: header.metaIv,
-        wrappedMeta: header.wrappedMeta,
-        dataIv: header.dataIv,
-        chunksB64,
-      },
-      params.secretKey
-    );
-  } catch {
-    throw new Error('Failed to decrypt vault payload. Key mismatch or corrupted chunk.');
+      const end = Math.min(start + DOWNLOAD_PARALLEL, header.chunkCount);
+      const indices = Array.from({ length: end - start }, (_, i) => start + i);
+
+      const snaps = await Promise.all(
+        indices.map(async (idx) => {
+          const chunkId = `${header!.activeRevision}_${idx}`;
+          const chunkPath = `${vaultPath}/chunks/${chunkId}`;
+          try {
+            return await getDoc(doc(db, 'vaults', vaultId, 'chunks', chunkId));
+          } catch (err) {
+            const quotaErr = formatQuotaErrorIfApplicable(err);
+            if (quotaErr) throw quotaErr;
+            handleFirestoreError(err, OperationType.GET, chunkPath);
+          }
+        })
+      );
+
+      for (let k = 0; k < snaps.length; k++) {
+        const snap = snaps[k];
+        if (!snap || !snap.exists()) {
+          throw new Error(`Missing encrypted chunk ${start + k} in vault revision.`);
+        }
+        chunksB64[start + k] = (snap.data() as { dataB64: string }).dataB64;
+      }
+
+      const pct = 18 + Math.round((end / header.chunkCount) * 62);
+      params.onProgress?.({
+        phase: 'downloading',
+        percent: pct,
+        detail: `Downloaded encrypted slice ${end} of ${header.chunkCount}...`,
+      });
+    }
+
+    params.onProgress?.({
+      phase: 'decrypting',
+      percent: 88,
+      detail: 'Decrypting and unpacking files locally...',
+    });
+
+    try {
+      const decrypted = await decryptVaultPayload(
+        {
+          kdfSalt: header.kdfSalt,
+          metaIv: header.metaIv,
+          wrappedMeta: header.wrappedMeta,
+          dataIv: header.dataIv,
+          chunksB64,
+        },
+        params.secretKey
+      );
+      verifiedMeta = decrypted.meta;
+      restoredSnapshot = decrypted.snapshot;
+    } catch {
+      throw new Error('Failed to decrypt vault payload. Key mismatch or corrupted chunk.');
+    }
   }
 
   const fileUrlMap = new Map<string, string>();
-  const restoredFiles: WorkspaceFile[] = decrypted.snapshot.files.map((entry) => {
-    const copy = new Uint8Array(entry.data.byteLength);
-    copy.set(entry.data);
+  const restoredFiles: WorkspaceFile[] = restoredSnapshot.files.map((entry) => {
     const mimeType = entry.meta.mimeType || getMimeType(entry.meta.name);
-    const blobUrl = URL.createObjectURL(new Blob([copy], { type: mimeType }));
+    // Avoid copying full byte buffers again for large workspaces when Uint8Array owns its full ArrayBuffer
+    const blobSource =
+      entry.data.byteOffset === 0 && entry.data.byteLength === entry.data.buffer.byteLength
+        ? (entry.data.buffer as ArrayBuffer)
+        : entry.data.slice().buffer;
+    const blobUrl = URL.createObjectURL(new Blob([blobSource], { type: mimeType }));
     fileUrlMap.set(entry.meta.id, blobUrl);
 
     return {
@@ -526,7 +872,7 @@ export async function loadWorkspaceFromCloudVault(params: {
       path: entry.meta.path,
       folderPath: entry.meta.folderPath,
       extension: entry.meta.extension,
-      size: entry.meta.size,
+      size: entry.data.byteLength,
       compressedSize: entry.meta.compressedSize,
       category: entry.meta.category,
       mimeType,
@@ -539,7 +885,7 @@ export async function loadWorkspaceFromCloudVault(params: {
     };
   });
 
-  const restoredSlides: SlideItem[] = decrypted.snapshot.studio.slides
+  const restoredSlides: SlideItem[] = restoredSnapshot.studio.slides
     .filter((s) => fileUrlMap.has(s.fileId))
     .map((s) => ({
       id: s.id,
@@ -555,16 +901,19 @@ export async function loadWorkspaceFromCloudVault(params: {
     }));
 
   let restoredAudio: AudioTrack | null = null;
-  if (decrypted.snapshot.studio.audio) {
-    const audioMeta = decrypted.snapshot.studio.audio;
-    const audioCopy = new Uint8Array(audioMeta.data.byteLength);
-    audioCopy.set(audioMeta.data);
-    const audioUrl = URL.createObjectURL(new Blob([audioCopy], { type: audioMeta.mimeType }));
+  if (restoredSnapshot.studio.audio) {
+    const audioMeta = restoredSnapshot.studio.audio;
+    const audioSource =
+      audioMeta.data.byteOffset === 0 &&
+      audioMeta.data.byteLength === audioMeta.data.buffer.byteLength
+        ? (audioMeta.data.buffer as ArrayBuffer)
+        : audioMeta.data.slice().buffer;
+    const audioUrl = URL.createObjectURL(new Blob([audioSource], { type: audioMeta.mimeType }));
     restoredAudio = {
       id: `vault-audio-${Date.now()}`,
       name: audioMeta.name,
       mimeType: audioMeta.mimeType,
-      size: audioCopy.byteLength,
+      size: audioMeta.data.byteLength,
       data: audioMeta.data,
       url: audioUrl,
     };
@@ -579,14 +928,14 @@ export async function loadWorkspaceFromCloudVault(params: {
   return {
     vaultId,
     normalizedUsername: normalizeVaultUsername(params.username),
-    meta: decrypted.meta,
+    meta: verifiedMeta,
     files: restoredFiles,
-    explicitFolders: decrypted.snapshot.explicitFolders,
+    explicitFolders: restoredSnapshot.explicitFolders,
     studio: {
-      title: decrypted.snapshot.studio.title,
-      templateId: decrypted.snapshot.studio.templateId,
-      aspectRatio: decrypted.snapshot.studio.aspectRatio,
-      musicVolume: decrypted.snapshot.studio.musicVolume,
+      title: restoredSnapshot.studio.title,
+      templateId: restoredSnapshot.studio.templateId,
+      aspectRatio: restoredSnapshot.studio.aspectRatio,
+      musicVolume: restoredSnapshot.studio.musicVolume,
       slides: restoredSlides,
       audioTrack: restoredAudio,
     },
@@ -613,6 +962,8 @@ export async function clearCloudVaultContents(params: {
       existingHeader = snap.data() as FirestoreVaultHeaderDoc;
     }
   } catch (err) {
+    const quotaErr = formatQuotaErrorIfApplicable(err);
+    if (quotaErr) throw quotaErr;
     handleFirestoreError(err, OperationType.GET, vaultPath);
   }
 
@@ -656,6 +1007,8 @@ export async function clearCloudVaultContents(params: {
     if (isPermissionDeniedError(err)) {
       throw new Error('Incorrect encryption key. Cannot clear another user’s vault.');
     }
+    const quotaErr = formatQuotaErrorIfApplicable(err);
+    if (quotaErr) throw quotaErr;
     handleFirestoreError(err, OperationType.UPDATE, vaultPath);
   }
 }

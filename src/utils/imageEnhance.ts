@@ -326,3 +326,84 @@ export async function enhanceImageBytes(
     URL.revokeObjectURL(srcUrl);
   }
 }
+
+/**
+ * Produces a lightweight, crisp cloud copy of a raster photo without mutating local files.
+ * Returns original bytes untouched if decoding fails or re-encoding does not reduce byte size.
+ */
+export async function optimizeImageForCloud(
+  sourceBytes: Uint8Array,
+  mimeType: string,
+  options: { maxEdge?: number; quality?: number; minBytesToOptimize?: number } = {}
+): Promise<{ data: Uint8Array; mimeType: string; optimized: boolean }> {
+  const maxEdge = options.maxEdge ?? 1920;
+  const quality = options.quality ?? 0.8;
+  const minBytes = options.minBytesToOptimize ?? 220 * 1024;
+
+  if (
+    typeof document === 'undefined' ||
+    sourceBytes.byteLength < minBytes ||
+    mimeType === 'image/gif' ||
+    mimeType === 'image/svg+xml'
+  ) {
+    return { data: sourceBytes, mimeType, optimized: false };
+  }
+
+  const safeCopy = new Uint8Array(sourceBytes.byteLength);
+  safeCopy.set(sourceBytes);
+  const srcBlob = new Blob([safeCopy], { type: mimeType || 'image/jpeg' });
+  const srcUrl = URL.createObjectURL(srcBlob);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Decode failed'));
+      el.src = srcUrl;
+    });
+
+    const scale = Math.min(1, maxEdge / Math.max(1, img.naturalWidth, img.naturalHeight));
+    const width = Math.max(1, Math.round(img.naturalWidth * scale));
+    const height = Math.max(1, Math.round(img.naturalHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { data: sourceBytes, mimeType, optimized: false };
+    }
+    ctx.drawImage(img, 0, 0, width, height);
+
+    // Prefer WebP for transparent PNGs/WebPs when supported, otherwise crisp JPEG
+    const preferredMime =
+      mimeType === 'image/png' || mimeType === 'image/webp' ? 'image/webp' : 'image/jpeg';
+
+    const outBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), preferredMime, quality);
+    });
+
+    if (!outBlob) {
+      return { data: sourceBytes, mimeType, optimized: false };
+    }
+
+    const outBytes = new Uint8Array(await outBlob.arrayBuffer());
+    // Release backing canvas memory immediately on large batches
+    canvas.width = 0;
+    canvas.height = 0;
+
+    if (outBytes.byteLength < sourceBytes.byteLength * 0.92) {
+      return {
+        data: outBytes,
+        mimeType: outBlob.type || preferredMime,
+        optimized: true,
+      };
+    }
+    return { data: sourceBytes, mimeType, optimized: false };
+  } catch {
+    return { data: sourceBytes, mimeType, optimized: false };
+  } finally {
+    URL.revokeObjectURL(srcUrl);
+  }
+}
+
