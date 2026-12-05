@@ -227,6 +227,7 @@ const PROD_CSP = [
   "child-src 'self' blob: https://*.firebaseapp.com https://accounts.google.com",
   "frame-src 'self' blob: https://*.firebaseapp.com https://accounts.google.com",
   "connect-src 'self' blob: ws: wss: https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com",
+  "manifest-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
@@ -482,6 +483,17 @@ async function startServer(): Promise<void> {
       express.static(DIST_DIR, {
         dotfiles: 'deny',
         index: 'index.html',
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (base === 'manifest.webmanifest') {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (base === 'sw.js') {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Service-Worker-Allowed', '/');
+          }
+        },
       })
     );
     app.get('*', (_req, res) => {

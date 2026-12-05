@@ -1,94 +1,192 @@
 import { useCallback, useEffect, useState } from 'react';
 import { registerSW } from 'virtual:pwa-register';
+import {
+  detectInstallPlatform,
+  type InstallGuidePlatform,
+  type InstallPlatformInfo,
+} from '../utils/pwaPlatform';
 
-interface BeforeInstallPromptEvent extends Event {
+export interface BeforeInstallPromptEvent extends Event {
+  readonly platforms?: string[];
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-let swRegistered = false;
-let swOfflineReady = false;
-const swListeners = new Set<(ready: boolean) => void>();
+interface PWAStoreState {
+  deferredPrompt: BeforeInstallPromptEvent | null;
+  isInstalled: boolean;
+  offlineReady: boolean;
+  platform: InstallPlatformInfo;
+}
 
-function ensureServiceWorkerRegistered(): void {
-  if (swRegistered || typeof window === 'undefined' || !('serviceWorker' in navigator)) {
-    return;
-  }
-  swRegistered = true;
+function checkIsStandalone(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia?.('(display-mode: standalone)').matches === true ||
+    window.matchMedia?.('(display-mode: minimal-ui)').matches === true ||
+    (window.navigator as unknown as { standalone?: boolean }).standalone === true
+  );
+}
+
+function checkIsInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
   try {
-    registerSW({
-      immediate: true,
-      onOfflineReady() {
-        swOfflineReady = true;
-        swListeners.forEach((cb) => cb(true));
-      },
-      onRegisterError() {
-        // Non-fatal in restricted iframe contexts
-      },
-    });
+    return window.self !== window.top;
   } catch {
-    // Non-fatal fallback
+    return true;
   }
 }
 
-export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
-  const [isIOS, setIsIOS] = useState(false);
-  const [offlineReady, setOfflineReady] = useState(swOfflineReady);
+function readInitialPlatform(): InstallPlatformInfo {
+  if (typeof window === 'undefined') {
+    return detectInstallPlatform('');
+  }
+  return detectInstallPlatform(window.navigator.userAgent, {
+    isInIframe: checkIsInIframe(),
+    maxTouchPoints: window.navigator.maxTouchPoints ?? 0,
+  });
+}
+
+let storeInitialized = false;
+let swRegistered = false;
+
+let pwaState: PWAStoreState = {
+  deferredPrompt: null,
+  isInstalled: false,
+  offlineReady: false,
+  platform: readInitialPlatform(),
+};
+
+const listeners = new Set<() => void>();
+
+function notifyListeners(): void {
+  listeners.forEach((fn) => fn());
+}
+
+function setPwaState(patch: Partial<PWAStoreState>): void {
+  pwaState = { ...pwaState, ...patch };
+  notifyListeners();
+}
+
+/**
+ * Initializes global PWA listeners and registers the Service Worker once at app boot
+ * so early `beforeinstallprompt` events on the landing page are never missed and are
+ * shared across every install button (header, sidebar, and mobile drawer).
+ */
+export function initPWA(): void {
+  if (typeof window === 'undefined') return;
+
+  if (!storeInitialized) {
+    storeInitialized = true;
+    pwaState = {
+      ...pwaState,
+      isInstalled: checkIsStandalone(),
+      platform: readInitialPlatform(),
+    };
+
+    window.addEventListener('beforeinstallprompt', (e: Event) => {
+      e.preventDefault();
+      setPwaState({ deferredPrompt: e as BeforeInstallPromptEvent });
+    });
+
+    window.addEventListener('appinstalled', () => {
+      setPwaState({ isInstalled: true, deferredPrompt: null });
+    });
+
+    const standaloneQuery = window.matchMedia?.('(display-mode: standalone)');
+    if (standaloneQuery) {
+      const onDisplayModeChange = (ev: MediaQueryListEvent) => {
+        if (ev.matches) {
+          setPwaState({ isInstalled: true, deferredPrompt: null });
+        }
+      };
+      if (typeof standaloneQuery.addEventListener === 'function') {
+        standaloneQuery.addEventListener('change', onDisplayModeChange);
+      }
+    }
+  }
+
+  if (!swRegistered && 'serviceWorker' in navigator) {
+    swRegistered = true;
+    try {
+      registerSW({
+        immediate: true,
+        onOfflineReady() {
+          setPwaState({ offlineReady: true });
+        },
+        onRegisterError(err) {
+          if (import.meta.env.DEV) {
+            console.warn('[PWA] Service worker registration skipped:', err);
+          }
+        },
+      });
+    } catch {
+      // Non-fatal in restricted sandboxed contexts
+    }
+  }
+}
+
+export async function triggerPWAInstall(): Promise<'accepted' | 'dismissed' | 'unavailable'> {
+  const promptEvent = pwaState.deferredPrompt;
+  if (!promptEvent) return 'unavailable';
+  try {
+    await promptEvent.prompt();
+    const { outcome } = await promptEvent.userChoice;
+    if (outcome === 'accepted') {
+      setPwaState({ isInstalled: true, deferredPrompt: null });
+      return 'accepted';
+    }
+    // A BeforeInstallPromptEvent can only be prompted once per Chrome spec
+    setPwaState({ deferredPrompt: null });
+    return 'dismissed';
+  } catch {
+    setPwaState({ deferredPrompt: null });
+    return 'unavailable';
+  }
+}
+
+export interface UsePWAInstallResult {
+  isInstallable: boolean;
+  isInstalled: boolean;
+  isIOS: boolean;
+  isAndroid: boolean;
+  isInIframe: boolean;
+  guidePlatform: InstallGuidePlatform;
+  offlineReady: boolean;
+  install: () => Promise<boolean>;
+}
+
+export function usePWAInstall(): UsePWAInstallResult {
+  const [snapshot, setSnapshot] = useState<PWAStoreState>(() => {
+    if (typeof window !== 'undefined' && !storeInitialized) {
+      initPWA();
+    }
+    return pwaState;
+  });
 
   useEffect(() => {
-    ensureServiceWorkerRegistered();
-
-    const onReady = (ready: boolean) => setOfflineReady(ready);
-    swListeners.add(onReady);
-    if (swOfflineReady) setOfflineReady(true);
-
-    const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    setIsInstalled(isStandalone);
-
-    const ua = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(ua));
-
-    const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-
-    const handleAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
-
+    initPWA();
+    const sync = () => setSnapshot(pwaState);
+    listeners.add(sync);
+    sync();
     return () => {
-      swListeners.delete(onReady);
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', handleAppInstalled);
+      listeners.delete(sync);
     };
   }, []);
 
   const install = useCallback(async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-      return true;
-    }
-    return false;
-  }, [deferredPrompt]);
+    const result = await triggerPWAInstall();
+    return result === 'accepted';
+  }, []);
 
   return {
-    isInstallable: Boolean(deferredPrompt),
-    isInstalled,
-    isIOS,
-    offlineReady,
+    isInstallable: Boolean(snapshot.deferredPrompt),
+    isInstalled: snapshot.isInstalled,
+    isIOS: snapshot.platform.isIOS,
+    isAndroid: snapshot.platform.isAndroid,
+    isInIframe: snapshot.platform.isInIframe,
+    guidePlatform: snapshot.platform.guidePlatform,
+    offlineReady: snapshot.offlineReady,
     install,
   };
 }
