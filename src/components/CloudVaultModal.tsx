@@ -101,7 +101,24 @@ export function CloudVaultModal({
     for (const f of files) {
       const key = getRootFolderForFile(f);
       const existing = map.get(key);
-      const size = f.data.byteLength + (f.originalData?.byteLength ?? 0);
+      const dataLen = f.data.byteLength;
+      const origLen = f.originalData?.byteLength ?? 0;
+      let size = dataLen + origLen;
+      if (storageMode === 'compact') {
+        size = dataLen;
+      } else if (storageMode === 'optimized') {
+        if (
+          f.category === 'image' &&
+          f.mimeType !== 'image/gif' &&
+          f.mimeType !== 'image/svg+xml' &&
+          dataLen >= OPTIMIZABLE_MIN_BYTES
+        ) {
+          const ratio = f.mimeType === 'image/png' ? 0.18 : 0.35;
+          size = Math.min(dataLen, Math.max(90 * 1024, Math.round(dataLen * ratio)));
+        } else {
+          size = dataLen;
+        }
+      }
       if (existing) {
         existing.count += 1;
         existing.bytes += size;
@@ -115,7 +132,7 @@ export function CloudVaultModal({
       }
     }
     return Array.from(map.values()).sort((a, b) => b.bytes - a.bytes);
-  }, [files]);
+  }, [files, storageMode]);
 
   const allFolderKeys = useMemo(
     () => rootFolderGroups.map((g) => g.key),
@@ -221,15 +238,16 @@ export function CloudVaultModal({
       setUsername(linkedUsername);
     }
 
-    // Smart initial mode suggestion without removing user choice
+    // Smart initial mode suggestion so large enhanced workspaces don't upload 3x duplicate backups by default
     const fullRaw = files.reduce(
       (sum, f) => sum + f.data.byteLength + (f.originalData?.byteLength ?? 0),
       0
     );
     const fullNoBackups = files.reduce((sum, f) => sum + f.data.byteLength, 0);
+    const backupOverhead = fullRaw - fullNoBackups;
     if (fullRaw > MAX_VAULT_CIPHER_BYTES) {
       setStorageMode(fullNoBackups <= MAX_VAULT_CIPHER_BYTES ? 'compact' : 'optimized');
-    } else if (fullRaw > SPARK_FREE_TIER_BYTES * 0.8 && fullRaw - fullNoBackups > 50 * 1024 * 1024) {
+    } else if (backupOverhead > 20 * 1024 * 1024) {
       setStorageMode('compact');
     } else {
       setStorageMode('original');
@@ -518,10 +536,10 @@ export function CloudVaultModal({
         {/* Active Progress */}
         {busy && progress && (
           <div className="mt-4 rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1E1C19] p-3.5">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="flex items-center gap-2 font-medium text-[#181715] dark:text-[#F4F0E8] min-w-0">
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#8C6B32] dark:text-[#C29B57]" />
-                <span className="truncate">{progress.detail}</span>
+            <div className="flex items-start justify-between gap-2 text-xs">
+              <span className="flex items-start gap-2 font-medium text-[#181715] dark:text-[#F4F0E8] min-w-0 leading-snug">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 mt-0.5 animate-spin text-[#8C6B32] dark:text-[#C29B57]" />
+                <span className="break-words">{progress.detail}</span>
               </span>
               <span className="font-mono tabular-nums text-[#8C6B32] dark:text-[#C29B57] shrink-0">
                 {progress.percent}%

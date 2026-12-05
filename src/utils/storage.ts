@@ -61,6 +61,12 @@ interface StoredFileRecord {
   mimeType: string;
   lastModified: number;
   buffer: ArrayBuffer;
+  thumbnailBuffer?: ArrayBuffer;
+  thumbnailMimeType?: string;
+  capturedAt?: number;
+  width?: number;
+  height?: number;
+  luminance?: number;
   originalBuffer?: ArrayBuffer;
   originalSize?: number;
   enhancedPreset?: EnhancePreset;
@@ -88,46 +94,133 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
+const IDB_BATCH_MAX_FILES = 24;
+const IDB_BATCH_MAX_BYTES = 24 * 1024 * 1024;
+
+function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+function toStoredRecord(file: WorkspaceFile): StoredFileRecord {
+  return {
+    id: file.id,
+    name: file.name,
+    path: file.path,
+    folderPath: file.folderPath,
+    extension: file.extension,
+    size: file.size,
+    compressedSize: file.compressedSize,
+    category: file.category,
+    mimeType: file.mimeType,
+    lastModified: file.lastModified,
+    buffer: toExactArrayBuffer(file.data),
+    thumbnailBuffer: file.thumbnailData ? toExactArrayBuffer(file.thumbnailData) : undefined,
+    thumbnailMimeType: file.thumbnailMimeType,
+    capturedAt: file.capturedAt,
+    width: file.width,
+    height: file.height,
+    luminance: file.luminance,
+    originalBuffer: file.originalData ? toExactArrayBuffer(file.originalData) : undefined,
+    originalSize: file.originalSize,
+    enhancedPreset: file.enhancedPreset,
+  };
+}
+
+function waitForTransaction(tx: IDBTransaction): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+  });
+}
+
+async function writeRecordsInBatches(db: IDBDatabase, files: WorkspaceFile[]): Promise<void> {
+  let cursor = 0;
+  while (cursor < files.length) {
+    const tx = db.transaction(STORE_FILES, 'readwrite');
+    const store = tx.objectStore(STORE_FILES);
+    let batchBytes = 0;
+    let batchCount = 0;
+
+    while (cursor < files.length) {
+      const file = files[cursor];
+      const weight = file.data.byteLength + (file.originalData?.byteLength ?? 0);
+      if (
+        batchCount > 0 &&
+        (batchCount >= IDB_BATCH_MAX_FILES || batchBytes + weight > IDB_BATCH_MAX_BYTES)
+      ) {
+        break;
+      }
+      store.put(toStoredRecord(file));
+      batchBytes += weight;
+      batchCount += 1;
+      cursor += 1;
+    }
+
+    await waitForTransaction(tx);
+    if (cursor < files.length) {
+      // Yield a tick between heavy write batches so browser stays responsive
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+}
+
+export async function upsertWorkspaceFiles(files: WorkspaceFile[]): Promise<void> {
+  if (files.length === 0) return;
+  try {
+    const db = await openDatabase();
+    try {
+      await writeRecordsInBatches(db, files);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Graceful fallback when storage quota is reached
+  }
+}
+
+export async function deleteWorkspaceFiles(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    const db = await openDatabase();
+    try {
+      const tx = db.transaction(STORE_FILES, 'readwrite');
+      const store = tx.objectStore(STORE_FILES);
+      for (const id of ids) {
+        store.delete(id);
+      }
+      await waitForTransaction(tx);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Ignore storage errors silently
+  }
+}
+
 export async function saveWorkspaceFiles(files: WorkspaceFile[]): Promise<void> {
   try {
     const db = await openDatabase();
-    const tx = db.transaction(STORE_FILES, 'readwrite');
-    const store = tx.objectStore(STORE_FILES);
-    store.clear();
+    try {
+      const clearTx = db.transaction(STORE_FILES, 'readwrite');
+      clearTx.objectStore(STORE_FILES).clear();
+      await waitForTransaction(clearTx);
 
-    for (const file of files) {
-      const copy = new Uint8Array(file.data.byteLength);
-      copy.set(file.data);
-      let originalCopy: ArrayBuffer | undefined;
-      if (file.originalData) {
-        const orig = new Uint8Array(file.originalData.byteLength);
-        orig.set(file.originalData);
-        originalCopy = orig.buffer;
+      if (files.length > 0) {
+        await writeRecordsInBatches(db, files);
       }
-      const record: StoredFileRecord = {
-        id: file.id,
-        name: file.name,
-        path: file.path,
-        folderPath: file.folderPath,
-        extension: file.extension,
-        size: file.size,
-        compressedSize: file.compressedSize,
-        category: file.category,
-        mimeType: file.mimeType,
-        lastModified: file.lastModified,
-        buffer: copy.buffer,
-        originalBuffer: originalCopy,
-        originalSize: file.originalSize,
-        enhancedPreset: file.enhancedPreset,
-      };
-      store.put(record);
+    } finally {
+      db.close();
     }
-
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
   } catch {
     // Graceful fallback when storage quota is reached
   }
@@ -150,6 +243,15 @@ export async function loadWorkspaceFiles(): Promise<WorkspaceFile[]> {
       const data = new Uint8Array(rec.buffer);
       const blob = new Blob([data], { type: rec.mimeType });
       const blobUrl = URL.createObjectURL(blob);
+      const thumbnailData = rec.thumbnailBuffer
+        ? new Uint8Array(rec.thumbnailBuffer)
+        : undefined;
+      const thumbnailMimeType = rec.thumbnailMimeType;
+      const thumbnailUrl = thumbnailData
+        ? URL.createObjectURL(
+            new Blob([rec.thumbnailBuffer!], { type: thumbnailMimeType || 'image/jpeg' })
+          )
+        : undefined;
       const originalData = rec.originalBuffer
         ? new Uint8Array(rec.originalBuffer)
         : undefined;
@@ -164,8 +266,15 @@ export async function loadWorkspaceFiles(): Promise<WorkspaceFile[]> {
         category: rec.category,
         mimeType: rec.mimeType,
         lastModified: rec.lastModified,
+        capturedAt: rec.capturedAt,
+        width: rec.width,
+        height: rec.height,
+        luminance: rec.luminance,
         data,
         blobUrl,
+        thumbnailData,
+        thumbnailMimeType,
+        thumbnailUrl,
         originalData,
         originalSize: rec.originalSize,
         enhancedPreset: rec.enhancedPreset,

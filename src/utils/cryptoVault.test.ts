@@ -325,4 +325,76 @@ test('SVX2 streaming encryption/decryption round-trips across multi-chunk bounda
   );
 });
 
+test('SVX2 readFramedRawChunk + isChunkCompressible fast path skips zlib on JPG chunks and round-trips cleanly', async () => {
+  const fakeJpg = new Uint8Array(6000).map((_, i) => (i * 131 + 7) % 256);
+  const snapshot: VaultWorkspaceSnapshot = {
+    version: 1,
+    explicitFolders: ['photos'],
+    files: [
+      {
+        meta: {
+          id: 'jpg-1',
+          name: 'portrait.jpg',
+          path: 'photos/portrait.jpg',
+          folderPath: 'photos',
+          extension: 'jpg',
+          size: fakeJpg.byteLength,
+          category: 'image',
+          mimeType: 'image/jpeg',
+          lastModified: 1700000000000,
+          dataByteLength: fakeJpg.byteLength,
+          originalByteLength: 0,
+        },
+        data: fakeJpg,
+      },
+    ],
+    studio: {
+      title: 'Fast Path',
+      templateId: 'cinematic-memories',
+      aspectRatio: '16:9',
+      musicVolume: 0.8,
+      slides: [],
+    },
+  };
+
+  const plan = createVaultV2StreamPlan(snapshot, 1024);
+  // Chunk 0 contains the JSON header (compressible); middle pure-JPG chunks are not compressible
+  assert.equal(plan.isChunkCompressible(0), true);
+  assert.equal(plan.isChunkCompressible(plan.chunkCount - 1), false);
+
+  const salt = randomBytes(16);
+  const baseIv = randomBytes(12);
+  const aesKey = await deriveVaultAesKey('SVX-FAST-PATH-1234-5678', salt);
+  const vaultId = await deriveVaultId('fast-path-vault');
+  const revision = 'rev2_fedcba9876543210abcd';
+
+  const assembler = new VaultV2StreamAssembler();
+  for (let i = 0; i < plan.chunkCount; i++) {
+    const compressible = plan.isChunkCompressible(i);
+    const cipher = await encryptVaultV2Chunk({
+      aesKey,
+      baseIv,
+      preframedRawSlice: plan.readFramedRawChunk(i),
+      skipCompression: !compressible,
+      vaultId,
+      revision,
+      index: i,
+      totalChunks: plan.chunkCount,
+    });
+    const plain = await decryptVaultV2Chunk({
+      aesKey,
+      baseIv,
+      cipherBytes: cipher,
+      vaultId,
+      revision,
+      index: i,
+      totalChunks: plan.chunkCount,
+    });
+    assembler.push(plain);
+  }
+  const restored = assembler.finish();
+  assert.deepEqual(restored.files[0].data, fakeJpg);
+});
+
+
 

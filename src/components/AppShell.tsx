@@ -5,16 +5,21 @@ import {
   Cloud,
   Film,
   FolderArchive,
+  HardDrive,
   Home,
   LayoutDashboard,
   Menu,
   Moon,
+  Radio,
+  ShieldCheck,
   Sun,
   Upload,
   X,
 } from 'lucide-react';
 import type { AppSection, ThemeMode } from '../types/workspace';
 import { formatBytes } from '../utils/archiveSecurity';
+import { usePersistentStorage, usePWAInstall } from '../hooks/usePWA';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AppShellProps {
   activeSection: AppSection;
@@ -23,12 +28,14 @@ interface AppShellProps {
   fileCount: number;
   slideCount: number;
   storageUsedBytes: number;
+  storageQuotaBytes: number;
   linkedVaultUsername: string | null;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
   onNavigate: (section: AppSection) => void;
   onUploadTrigger: () => void;
   onOpenCloudVault: () => void;
+  onOpenBeam?: () => void;
   children: ReactNode;
 }
 
@@ -39,15 +46,20 @@ export function AppShell({
   fileCount,
   slideCount,
   storageUsedBytes,
+  storageQuotaBytes,
   linkedVaultUsername,
   onToggleSidebar,
   onToggleTheme,
   onNavigate,
   onUploadTrigger,
   onOpenCloudVault,
+  onOpenBeam,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const { offlineReady } = usePWAInstall();
+  const { supported: persistSupported, persisted, requesting, requestPersistence } =
+    usePersistentStorage();
 
   const navItems: Array<{
     id: AppSection;
@@ -138,10 +150,60 @@ export function AppShell({
             )}
           </button>
 
+          {onOpenBeam && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenBeam();
+                setMobileMenuOpen(false);
+              }}
+              title="Direct Phone ↔ Laptop P2P Beam"
+              className={`w-full flex items-center justify-between gap-2 rounded-lg border border-[#D8D0C2] dark:border-[#34302A] bg-white/80 dark:bg-[#221F1A] px-3 py-2 text-xs font-medium text-[#181715] dark:text-[#F4F0E8] hover:border-[#9E7B3E] dark:hover:border-[#C29B57] transition-colors ${
+                compact ? 'justify-center' : ''
+              }`}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Radio className="h-3.5 w-3.5 shrink-0 text-[#8C6B32] dark:text-[#C29B57]" aria-hidden="true" />
+                {!compact && <span className="truncate">P2P Beam (QR)</span>}
+              </span>
+              {!compact && (
+                <span className="font-mono text-[10px] text-[#8C6B32] dark:text-[#C29B57]">
+                  Direct
+                </span>
+              )}
+            </button>
+          )}
+
+          <PWAInstallButton compact={compact} />
+
           {!compact && (
-            <div className="px-2 py-1.5 text-xs text-[#6B655D] dark:text-[#A39B8E]">
-              <p className="font-medium text-[#181715] dark:text-[#F4F0E8]">Local Cache</p>
-              <p className="mt-0.5 font-mono tabular-nums">{formatBytes(storageUsedBytes)} stored</p>
+            <div className="rounded-lg border border-[#E5DFD3]/80 dark:border-[#2C2924] bg-[#FAF8F4]/70 dark:bg-[#141311]/60 px-2.5 py-2 text-xs text-[#6B655D] dark:text-[#A39B8E] space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[#181715] dark:text-[#F4F0E8]">
+                  <HardDrive className="h-3.5 w-3.5 text-[#8C6B32] dark:text-[#C29B57]" aria-hidden="true" />
+                  Saved Offline
+                </span>
+                {(persisted || offlineReady) && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-[#7E602D] dark:text-[#E2C282]">
+                    <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                    {persisted ? 'Locked' : 'Ready'}
+                  </span>
+                )}
+              </div>
+              <p className="font-mono text-[11px] tabular-nums">
+                {formatBytes(storageUsedBytes)}
+                {storageQuotaBytes > 0 ? ` / ${formatBytes(storageQuotaBytes)}` : ' stored'}
+              </p>
+              {persistSupported && persisted === false && (
+                <button
+                  type="button"
+                  disabled={requesting}
+                  onClick={() => void requestPersistence()}
+                  className="w-full rounded-md border border-[#D8D0C2] dark:border-[#34302A] bg-white dark:bg-[#221F1A] px-2 py-1 text-[10px] font-medium text-[#181715] dark:text-[#F4F0E8] hover:border-[#9E7B3E] dark:hover:border-[#C29B57] transition-colors disabled:opacity-50"
+                >
+                  {requesting ? 'Protecting...' : 'Keep Saved Offline'}
+                </button>
+              )}
             </div>
           )}
 

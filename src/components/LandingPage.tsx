@@ -123,10 +123,10 @@ export function LandingPage({
                 <div className="absolute bottom-4 left-4 right-4 sm:bottom-6 sm:left-6 sm:right-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
                   <div className="rounded-xl border border-white/20 bg-[#181715]/80 backdrop-blur-md px-4 py-3 text-[#FAF8F4] max-w-sm">
                     <p className="text-[11px] font-mono tracking-wider text-[#D9B97E]">
-                      atelier-monograph.zip · 8 files
+                      botanical-monograph.zip · 14 files
                     </p>
                     <p className="mt-1 font-serif text-lg font-medium leading-snug">
-                      Unpacked locally in 120ms with folder hierarchy preserved
+                      Unpacked off-thread with thumbnails cached offline
                     </p>
                   </div>
 
@@ -144,19 +144,19 @@ export function LandingPage({
               <div className="mt-3 grid grid-cols-3 gap-2.5">
                 {[
                   {
-                    src: '/src/assets/images/sample_arch_courtyard_1796193347038.jpg',
-                    label: 'courtyard-golden-hour.jpg',
+                    src: '/src/assets/images/sample_twilight_bougainvillea_1796438860010.jpg',
+                    label: 'twilight-bougainvillea.jpg',
                     meta: '4.0s · Zoom',
                   },
                   {
-                    src: '/src/assets/images/sample_ceramic_stilllife_1796193349184.jpg',
-                    label: 'travertine-ceramic.jpg',
+                    src: '/src/assets/images/sample_orange_gerbera_1796438856949.jpg',
+                    label: 'orange-gerbera.jpg',
                     meta: '3.5s · Dissolve',
                   },
                   {
-                    src: '/src/assets/images/sample_botanical_glass_1796193348526.jpg',
-                    label: 'amber-botanical.jpg',
-                    meta: '5.0s · Fade',
+                    src: '/src/assets/images/sample_crimson_rose_1796438856490.jpg',
+                    label: 'crimson-rose.jpg',
+                    meta: '4.5s · Fade',
                   },
                 ].map((item, idx) => (
                   <motion.div
@@ -280,16 +280,16 @@ export function LandingPage({
             <div className="mt-5 grid grid-cols-2 gap-3">
               <div className="aspect-[4/3] overflow-hidden rounded-lg bg-[#E5DFD3] dark:bg-[#2A2722]">
                 <img
-                  src="/src/assets/images/sample_arch_courtyard_1796193347038.jpg"
-                  alt="Sample architectural courtyard photo"
+                  src="/src/assets/images/sample_golden_hibiscus_1796438858589.jpg"
+                  alt="Golden sunset hibiscus macro photograph"
                   referrerPolicy="no-referrer"
                   className="h-full w-full object-cover"
                 />
               </div>
               <div className="aspect-[4/3] overflow-hidden rounded-lg bg-[#E5DFD3] dark:bg-[#2A2722]">
                 <img
-                  src="/src/assets/images/sample_ceramic_stilllife_1796193349184.jpg"
-                  alt="Sample ceramic vessel still life"
+                  src="/src/assets/images/sample_indigo_pansy_1796438861811.jpg"
+                  alt="Royal indigo velvet pansy macro photograph"
                   referrerPolicy="no-referrer"
                   className="h-full w-full object-cover"
                 />
@@ -355,8 +355,8 @@ export function LandingPage({
               <div className="md:col-span-5">
                 <div className="aspect-square overflow-hidden rounded-xl border border-[#E5DFD3] dark:border-[#2E2B26] bg-[#EAE4D8] dark:bg-[#26231F]">
                   <img
-                    src="/src/assets/images/sample_botanical_glass_1796193348526.jpg"
-                    alt="Botanical still life featured in Slideshow Studio"
+                    src="/src/assets/images/sample_striped_rose_1796438859567.jpg"
+                    alt="Crimson and cream striped rose featured in Slideshow Studio"
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-cover"
                   />

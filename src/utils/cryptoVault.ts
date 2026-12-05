@@ -102,9 +102,71 @@ function getCrypto(): Crypto {
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;
+}
+
+const PRECOMPRESSED_EXTENSIONS = new Set([
+  'jpg',
+  'jpeg',
+  'jfif',
+  'png',
+  'webp',
+  'gif',
+  'avif',
+  'heic',
+  'heif',
+  'mp4',
+  'm4v',
+  'mov',
+  'webm',
+  'mkv',
+  'avi',
+  'mp3',
+  'm4a',
+  'aac',
+  'ogg',
+  'opus',
+  'flac',
+  'zip',
+  'gz',
+  'tgz',
+  'bz2',
+  'xz',
+  '7z',
+  'rar',
+  'pdf',
+  'woff',
+  'woff2',
+]);
+
+export function isExtensionPrecompressed(extension: string, mimeType?: string): boolean {
+  const ext = extension.toLowerCase().replace(/^\./, '');
+  if (PRECOMPRESSED_EXTENSIONS.has(ext)) return true;
+  if (!mimeType) return false;
+  const m = mimeType.toLowerCase();
+  return (
+    m === 'image/jpeg' ||
+    m === 'image/png' ||
+    m === 'image/webp' ||
+    m === 'image/gif' ||
+    m === 'image/avif' ||
+    m.startsWith('video/') ||
+    m === 'audio/mpeg' ||
+    m === 'audio/mp4' ||
+    m === 'audio/aac' ||
+    m === 'audio/ogg' ||
+    m === 'application/pdf' ||
+    m === 'application/zip'
+  );
 }
 
 export function uint8ToBase64(bytes: Uint8Array): string {
@@ -575,6 +637,8 @@ export interface VaultV2StreamPlan {
   chunkCount: number;
   chunkSize: number;
   readChunk: (index: number) => Uint8Array;
+  readFramedRawChunk: (index: number) => Uint8Array;
+  isChunkCompressible: (index: number) => boolean;
 }
 
 /**
@@ -618,14 +682,22 @@ export function createVaultV2StreamPlan(
   new DataView(prefix.buffer).setUint32(4, headerBytes.byteLength, false);
 
   const segments: Uint8Array[] = [prefix, headerBytes];
+  const segmentCompressible: boolean[] = [false, true];
   for (const entry of snapshot.files) {
-    if (entry.data.byteLength > 0) segments.push(entry.data);
+    const compressible = !isExtensionPrecompressed(entry.meta.extension, entry.meta.mimeType);
+    if (entry.data.byteLength > 0) {
+      segments.push(entry.data);
+      segmentCompressible.push(compressible);
+    }
     if (entry.originalData && entry.originalData.byteLength > 0) {
       segments.push(entry.originalData);
+      segmentCompressible.push(compressible);
     }
   }
   if (snapshot.studio.audio && snapshot.studio.audio.data.byteLength > 0) {
+    const ext = snapshot.studio.audio.name.split('.').pop() || '';
     segments.push(snapshot.studio.audio.data);
+    segmentCompressible.push(!isExtensionPrecompressed(ext, snapshot.studio.audio.mimeType));
   }
 
   const segmentStarts: number[] = new Array(segments.length);
@@ -657,13 +729,8 @@ export function createVaultV2StreamPlan(
     return segments.length;
   };
 
-  const readChunk = (index: number): Uint8Array => {
-    if (index < 0 || index >= chunkCount) {
-      throw new RangeError(`Chunk index ${index} out of bounds (0..${chunkCount - 1}).`);
-    }
+  const fillChunkInto = (index: number, out: Uint8Array, destOffset: number, len: number): void => {
     const startOffset = index * chunkSize;
-    const len = Math.min(chunkSize, totalPlainBytes - startOffset);
-    const out = new Uint8Array(len);
     let written = 0;
     let segIdx = findSegmentIndex(startOffset);
     let cursor = startOffset;
@@ -672,13 +739,59 @@ export function createVaultV2StreamPlan(
       const seg = segments[segIdx];
       const offsetInSeg = cursor - segmentStarts[segIdx];
       const take = Math.min(len - written, seg.byteLength - offsetInSeg);
-      out.set(seg.subarray(offsetInSeg, offsetInSeg + take), written);
+      out.set(seg.subarray(offsetInSeg, offsetInSeg + take), destOffset + written);
       written += take;
       cursor += take;
       segIdx += 1;
     }
+  };
 
+  const isChunkCompressible = (index: number): boolean => {
+    if (index < 0 || index >= chunkCount) return false;
+    const startOffset = index * chunkSize;
+    const len = Math.min(chunkSize, totalPlainBytes - startOffset);
+    let compressibleBytes = 0;
+    let covered = 0;
+    let segIdx = findSegmentIndex(startOffset);
+    let cursor = startOffset;
+
+    while (covered < len && segIdx < segments.length) {
+      const seg = segments[segIdx];
+      const offsetInSeg = cursor - segmentStarts[segIdx];
+      const take = Math.min(len - covered, seg.byteLength - offsetInSeg);
+      if (segmentCompressible[segIdx]) {
+        compressibleBytes += take;
+        // Skip scanning further once at least 15% of the chunk is compressible text/raw data
+        if (compressibleBytes >= len * 0.15) return true;
+      }
+      covered += take;
+      cursor += take;
+      segIdx += 1;
+    }
+    return false;
+  };
+
+  const readChunk = (index: number): Uint8Array => {
+    if (index < 0 || index >= chunkCount) {
+      throw new RangeError(`Chunk index ${index} out of bounds (0..${chunkCount - 1}).`);
+    }
+    const startOffset = index * chunkSize;
+    const len = Math.min(chunkSize, totalPlainBytes - startOffset);
+    const out = new Uint8Array(len);
+    fillChunkInto(index, out, 0, len);
     return out;
+  };
+
+  const readFramedRawChunk = (index: number): Uint8Array => {
+    if (index < 0 || index >= chunkCount) {
+      throw new RangeError(`Chunk index ${index} out of bounds (0..${chunkCount - 1}).`);
+    }
+    const startOffset = index * chunkSize;
+    const len = Math.min(chunkSize, totalPlainBytes - startOffset);
+    const framed = new Uint8Array(1 + len);
+    framed[0] = CHUNK_FLAG_RAW;
+    fillChunkInto(index, framed, 1, len);
+    return framed;
   };
 
   return {
@@ -687,32 +800,50 @@ export function createVaultV2StreamPlan(
     chunkCount,
     chunkSize,
     readChunk,
+    readFramedRawChunk,
+    isChunkCompressible,
   };
 }
 
 export async function encryptVaultV2Chunk(params: {
   aesKey: CryptoKey;
   baseIv: Uint8Array;
-  rawSlice: Uint8Array;
+  rawSlice?: Uint8Array;
+  preframedRawSlice?: Uint8Array;
+  skipCompression?: boolean;
   vaultId: string;
   revision: string;
   index: number;
   totalChunks: number;
 }): Promise<Uint8Array> {
-  let flag = CHUNK_FLAG_RAW;
-  let body = params.rawSlice;
+  let framed: Uint8Array;
 
-  if (shouldTryDeflateChunk(params.rawSlice)) {
-    const deflated = zlibSync(params.rawSlice, { level: 1 });
-    if (deflated.byteLength < params.rawSlice.byteLength * 0.9) {
-      flag = CHUNK_FLAG_ZLIB;
-      body = deflated;
+  if (params.preframedRawSlice && params.skipCompression) {
+    // Fast single-allocation path for already-compressed JPG/PNG/WebP/MP4/MP3/ZIP chunks
+    framed = params.preframedRawSlice;
+  } else {
+    const rawSlice =
+      params.rawSlice ??
+      (params.preframedRawSlice ? params.preframedRawSlice.subarray(1) : new Uint8Array(0));
+    let flag = CHUNK_FLAG_RAW;
+    let body = rawSlice;
+
+    if (!params.skipCompression && shouldTryDeflateChunk(rawSlice)) {
+      const deflated = zlibSync(rawSlice, { level: 1 });
+      if (deflated.byteLength < rawSlice.byteLength * 0.9) {
+        flag = CHUNK_FLAG_ZLIB;
+        body = deflated;
+      }
+    }
+
+    if (flag === CHUNK_FLAG_RAW && params.preframedRawSlice) {
+      framed = params.preframedRawSlice;
+    } else {
+      framed = new Uint8Array(1 + body.byteLength);
+      framed[0] = flag;
+      framed.set(body, 1);
     }
   }
-
-  const framed = new Uint8Array(1 + body.byteLength);
-  framed[0] = flag;
-  framed.set(body, 1);
 
   const iv = deriveChunkIv(params.baseIv, params.index);
   const aad = buildChunkAad(params.vaultId, params.revision, params.index, params.totalChunks);

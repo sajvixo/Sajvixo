@@ -1,27 +1,35 @@
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowDownAZ,
   ArrowLeft,
   ArrowRight,
   BookmarkCheck,
+  CalendarClock,
+  CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
   Film,
   FolderOpen,
   ImagePlus,
+  Layers,
   Maximize2,
   Minimize2,
   Music,
   Pause,
   Play,
   Plus,
+  RotateCcw,
   SkipBack,
   SkipForward,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   Volume2,
   VolumeX,
+  Wand2,
   X,
 } from 'lucide-react';
 import { ChangeEvent, DragEvent, useEffect, useMemo, useRef, useState } from 'react';
@@ -34,9 +42,11 @@ import type {
   WorkspaceFile,
 } from '../types/workspace';
 import {
+  analyzeAndArrangeSlides,
   computeTotalSlideshowDuration,
   formatDurationClock,
-  magicArrangeSlides,
+  type MagicArrangeMode,
+  type MagicArrangeReport,
 } from '../utils/magicArrange';
 import { getSlideshowTemplate, SLIDESHOW_TEMPLATES } from '../utils/templates';
 import {
@@ -45,6 +55,7 @@ import {
   getSupportedVideoFormats,
 } from '../utils/videoExporter';
 import { triggerBlobDownload } from '../utils/zipClient';
+import { DepthParallaxCanvas } from './DepthParallaxCanvas';
 
 interface SlideshowStudioProps {
   projectTitle: string;
@@ -101,6 +112,7 @@ export function SlideshowStudio({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fitMode, setFitMode] = useState<'cover' | 'contain'>('cover');
+  const [living3D, setLiving3D] = useState(false);
   const [transitionTriggerKey, setTransitionTriggerKey] = useState(0);
   const [dragSlideIdx, setDragSlideIdx] = useState<number | null>(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
@@ -110,10 +122,16 @@ export function SlideshowStudio({
   } | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [studioNotice, setStudioNotice] = useState<string | null>(null);
+  const [arrangeMode, setArrangeMode] = useState<MagicArrangeMode>('smart');
+  const [arrangeMenuOpen, setArrangeMenuOpen] = useState(false);
+  const [selectedSlideIds, setSelectedSlideIds] = useState<Set<string>>(() => new Set());
+  const [lastArrangeReport, setLastArrangeReport] = useState<MagicArrangeReport | null>(null);
+  const [preArrangeSnapshot, setPreArrangeSnapshot] = useState<SlideItem[] | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const directImageInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const arrangeMenuRef = useRef<HTMLDivElement | null>(null);
 
   const activeTemplate = useMemo(() => getSlideshowTemplate(templateId), [templateId]);
   const supportedFormats = useMemo(() => getSupportedVideoFormats(), []);
@@ -184,13 +202,72 @@ export function SlideshowStudio({
     return () => window.removeEventListener('keydown', onKey);
   }, [isFullscreen, slides.length]);
 
-  const handleMagicArrange = () => {
+  // Close Magic Arrange menu on outside click or Escape
+  useEffect(() => {
+    if (!arrangeMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (arrangeMenuRef.current && !arrangeMenuRef.current.contains(e.target as Node)) {
+        setArrangeMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setArrangeMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [arrangeMenuOpen]);
+
+  // Keep selectedSlideIds synced if slides are removed
+  useEffect(() => {
+    if (selectedSlideIds.size === 0) return;
+    const valid = new Set(slides.map((s) => s.id));
+    let changed = false;
+    const next = new Set<string>();
+    selectedSlideIds.forEach((id) => {
+      if (valid.has(id)) next.add(id);
+      else changed = true;
+    });
+    if (changed) setSelectedSlideIds(next);
+  }, [slides, selectedSlideIds]);
+
+  const toggleSlideSelection = (slideId: string) => {
+    setSelectedSlideIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(slideId)) next.delete(slideId);
+      else next.add(slideId);
+      return next;
+    });
+  };
+
+  const handleMagicArrange = (modeOverride?: MagicArrangeMode, reverse = false) => {
     if (slides.length === 0) return;
-    const arranged = magicArrangeSlides(slides, aspectRatio);
+    const activeMode = modeOverride ?? arrangeMode;
+    setArrangeMode(activeMode);
+    setArrangeMenuOpen(false);
+    setPreArrangeSnapshot(slides.map((s) => ({ ...s })));
+
+    const { slides: arranged, report } = analyzeAndArrangeSlides(slides, aspectRatio, {
+      mode: activeMode,
+      selectedIds: selectedSlideIds.size >= 2 ? selectedSlideIds : undefined,
+      reverse,
+    });
     onUpdateSlides(arranged);
+    setLastArrangeReport(report);
     setActiveIndex(0);
     setTransitionTriggerKey((k) => k + 1);
-    setStudioNotice('Magic Arrange sequenced slides by orientation, contrast rhythm, and transitions.');
+    setStudioNotice(report.summary);
+  };
+
+  const handleUndoMagicArrange = () => {
+    if (!preArrangeSnapshot) return;
+    onUpdateSlides(preArrangeSnapshot);
+    setPreArrangeSnapshot(null);
+    setLastArrangeReport(null);
+    setStudioNotice('Restored previous slide order and transitions.');
   };
 
   const handleMoveSlide = (fromIdx: number, toIdx: number) => {
@@ -326,13 +403,25 @@ export function SlideshowStudio({
             transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
             className="relative h-full w-full overflow-hidden"
           >
-            <img
-              src={activeSlide.url}
-              alt={activeSlide.name}
-              className={`h-full w-full ${
-                fitMode === 'contain' ? 'object-contain' : 'object-cover'
-              }`}
-            />
+            {living3D ? (
+              <DepthParallaxCanvas
+                src={activeSlide.url}
+                alt={activeSlide.name}
+                compact
+                objectFit={fitMode}
+                defaultBreathe
+                defaultIntensity={0.95}
+                className="h-full w-full"
+              />
+            ) : (
+              <img
+                src={activeSlide.url}
+                alt={activeSlide.name}
+                className={`h-full w-full ${
+                  fitMode === 'contain' ? 'object-contain' : 'object-cover'
+                }`}
+              />
+            )}
             {activeTemplate.frameStyle === 'cinematic' && (
               <>
                 <div className="pointer-events-none absolute top-0 inset-x-0 h-[4%] bg-black/85" />
@@ -439,14 +528,104 @@ export function SlideshowStudio({
 
             {slides.length > 0 && (
               <>
-                <button
-                  type="button"
-                  onClick={handleMagicArrange}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  Magic Arrange
-                </button>
+                <div ref={arrangeMenuRef} className="relative inline-flex items-stretch shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleMagicArrange()}
+                    className="inline-flex items-center gap-1.5 pl-3.5 pr-2.5 py-2 rounded-l-lg bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {selectedSlideIds.size >= 2
+                      ? `Magic Arrange (${selectedSlideIds.size})`
+                      : 'Magic Arrange'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setArrangeMenuOpen((o) => !o)}
+                    aria-label="Choose Magic Arrange strategy"
+                    aria-expanded={arrangeMenuOpen}
+                    aria-haspopup="menu"
+                    className="inline-flex items-center px-2 py-2 rounded-r-lg border-l border-white/25 dark:border-black/20 bg-[#9E7B3E] dark:bg-[#C29B57] text-white dark:text-[#141311] hover:opacity-90 transition-opacity"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </button>
+
+                  {arrangeMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Magic Arrange options"
+                      className="absolute right-0 top-full mt-1.5 z-30 w-64 rounded-xl border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#1E1C19] p-1.5 shadow-xl text-left"
+                    >
+                      <p className="px-2.5 py-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[#8C6B32] dark:text-[#C29B57]">
+                        {selectedSlideIds.size >= 2
+                          ? `Arrange ${selectedSlideIds.size} selected slides`
+                          : `Arrange all ${slides.length} slides`}
+                      </p>
+                      {(
+                        [
+                          {
+                            id: 'smart',
+                            label: 'Smart Auto',
+                            desc: 'Detects capture dates, numbered sets, or visual rhythm',
+                            icon: Sparkles,
+                          },
+                          {
+                            id: 'date',
+                            label: 'Sort by Date',
+                            desc: 'EXIF capture date, filename stamp, or modified time',
+                            icon: CalendarClock,
+                          },
+                          {
+                            id: 'name',
+                            label: 'Sort by File Name',
+                            desc: 'Natural alphanumeric order (IMG_2 before IMG_10)',
+                            icon: ArrowDownAZ,
+                          },
+                          {
+                            id: 'rhythm',
+                            label: 'Visual Rhythm',
+                            desc: 'Best aspect-ratio opener & alternating luminance',
+                            icon: Wand2,
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const Icon = opt.icon;
+                        const active = arrangeMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => handleMagicArrange(opt.id, false)}
+                            className={`w-full flex items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                              active
+                                ? 'bg-[#F3EFE6] dark:bg-[#2A2620] text-[#181715] dark:text-[#F4F0E8]'
+                                : 'text-[#181715] dark:text-[#F4F0E8] hover:bg-[#FAF8F4] dark:hover:bg-[#26231E]'
+                            }`}
+                          >
+                            <Icon className="h-3.5 w-3.5 mt-0.5 shrink-0 text-[#8C6B32] dark:text-[#C29B57]" />
+                            <span className="min-w-0">
+                              <span className="block text-xs font-medium">{opt.label}</span>
+                              <span className="block text-[10px] leading-snug text-[#6B655D] dark:text-[#A39B8E]">
+                                {opt.desc}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                      <div className="my-1 border-t border-[#E5DFD3] dark:border-[#2C2924]" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleMagicArrange(arrangeMode, true)}
+                        className="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-[#6B655D] dark:text-[#A39B8E] hover:bg-[#FAF8F4] dark:hover:bg-[#26231E] hover:text-[#181715] dark:hover:text-[#F4F0E8]"
+                      >
+                        <span>Apply in reverse order</span>
+                        <span className="font-mono text-[10px]">Z→A</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -493,15 +672,41 @@ export function SlideshowStudio({
 
       {/* Notices & Export Progress */}
       {studioNotice && (
-        <div className="flex items-center justify-between rounded-xl border border-[#D8D0C2] dark:border-[#34302A] bg-[#F3EFE6] dark:bg-[#23201A] px-4 py-2.5 text-xs text-[#181715] dark:text-[#F4F0E8]">
-          <span>{studioNotice}</span>
-          <button
-            type="button"
-            onClick={() => setStudioNotice(null)}
-            className="text-[#8C6B32] dark:text-[#C29B57] font-medium hover:underline"
-          >
-            Dismiss
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#D8D0C2] dark:border-[#34302A] bg-[#F3EFE6] dark:bg-[#23201A] px-4 py-2.5 text-xs text-[#181715] dark:text-[#F4F0E8]">
+          <div className="space-y-0.5 min-w-0">
+            <p className="font-medium">{studioNotice}</p>
+            {lastArrangeReport && lastArrangeReport.arrangedCount > 1 && (
+              <p className="text-[11px] font-mono text-[#6B655D] dark:text-[#A39B8E]">
+                Opener: {lastArrangeReport.openerName} · Mix:{' '}
+                {(['zoom', 'dissolve', 'slide', 'fade'] as SlideTransition[])
+                  .filter((t) => lastArrangeReport.transitionCounts[t] > 0)
+                  .map((t) => `${t}×${lastArrangeReport.transitionCounts[t]}`)
+                  .join(' · ')}
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            {preArrangeSnapshot && (
+              <button
+                type="button"
+                onClick={handleUndoMagicArrange}
+                className="inline-flex items-center gap-1 rounded-md border border-[#C8BEA9] dark:border-[#423D35] bg-white/80 dark:bg-[#1B1916] px-2.5 py-1 text-[11px] font-medium text-[#181715] dark:text-[#F4F0E8] hover:border-[#9E7B3E]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Undo Arrange
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setStudioNotice(null);
+                setLastArrangeReport(null);
+              }}
+              className="text-[#8C6B32] dark:text-[#C29B57] font-medium hover:underline"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -599,29 +804,45 @@ export function SlideshowStudio({
                   ))}
                 </div>
 
-                <div className="flex items-center gap-1 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#23201B] p-0.5 text-xs">
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setFitMode('cover')}
-                    className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                      fitMode === 'cover'
-                        ? 'bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311]'
-                        : 'text-[#6B655D] dark:text-[#A39B8E]'
+                    aria-pressed={living3D}
+                    onClick={() => setLiving3D((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      living3D
+                        ? 'border-[#8C6B32] bg-[#8C6B32] text-[#FAF8F4]'
+                        : 'border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#23201B] text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8]'
                     }`}
                   >
-                    Fill
+                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                    Living 3D
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setFitMode('contain')}
-                    className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                      fitMode === 'contain'
-                        ? 'bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311]'
-                        : 'text-[#6B655D] dark:text-[#A39B8E]'
-                    }`}
-                  >
-                    Fit
-                  </button>
+
+                  <div className="flex items-center gap-1 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#23201B] p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setFitMode('cover')}
+                      className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                        fitMode === 'cover'
+                          ? 'bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311]'
+                          : 'text-[#6B655D] dark:text-[#A39B8E]'
+                      }`}
+                    >
+                      Fill
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFitMode('contain')}
+                      className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                        fitMode === 'contain'
+                          ? 'bg-[#181715] dark:bg-[#C29B57] text-[#FAF8F4] dark:text-[#141311]'
+                          : 'text-[#6B655D] dark:text-[#A39B8E]'
+                      }`}
+                    >
+                      Fit
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -688,22 +909,33 @@ export function SlideshowStudio({
 
             {/* Professional Timeline + Thumbnail Strip */}
             <div className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-4 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="font-serif text-xl font-medium text-[#181715] dark:text-[#F4F0E8]">
                     Timeline & Slide Sequence
                   </h2>
                   <p className="text-[11px] text-[#6B655D] dark:text-[#A39B8E]">
-                    Drag slides to reorder or use arrow buttons. Click any slide to tune timing and transition.
+                    Drag slides to reorder, or check 2+ slides to run Magic Arrange on that subset.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={onRequestClearSlides}
-                  className="text-xs font-medium text-red-700 dark:text-red-400 hover:underline"
-                >
-                  Clear All
-                </button>
+                <div className="flex items-center gap-3">
+                  {selectedSlideIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSlideIds(new Set())}
+                      className="text-xs font-medium text-[#8C6B32] dark:text-[#C29B57] hover:underline"
+                    >
+                      Clear selection ({selectedSlideIds.size})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onRequestClearSlides}
+                    className="text-xs font-medium text-red-700 dark:text-red-400 hover:underline"
+                  >
+                    Clear All
+                  </button>
+                </div>
               </div>
 
               {/* Proportional Visual Timeline Track */}
@@ -728,6 +960,7 @@ export function SlideshowStudio({
               <div className="flex gap-3 overflow-x-auto pb-2">
                 {slides.map((slide, idx) => {
                   const isActive = idx === clampedIndex;
+                  const isChecked = selectedSlideIds.has(slide.id);
                   return (
                     <div
                       key={slide.id}
@@ -738,9 +971,28 @@ export function SlideshowStudio({
                       className={`w-36 shrink-0 rounded-xl border p-2 transition-colors cursor-grab active:cursor-grabbing ${
                         isActive
                           ? 'border-[#9E7B3E] dark:border-[#C29B57] bg-[#F7F3EB] dark:bg-[#26221B]'
+                          : isChecked
+                          ? 'border-[#9E7B3E]/60 dark:border-[#C29B57]/60 bg-[#FAF6ED] dark:bg-[#201D18]'
                           : 'border-[#E5DFD3] dark:border-[#2C2924] bg-[#FAF8F4] dark:bg-[#161412]'
                       }`}
                     >
+                      <div className="mb-1 flex items-center justify-between">
+                        <button
+                          type="button"
+                          onClick={() => toggleSlideSelection(slide.id)}
+                          aria-label={isChecked ? `Deselect slide ${slide.name}` : `Select slide ${slide.name}`}
+                          className="p-0.5 text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8]"
+                        >
+                          {isChecked ? (
+                            <CheckSquare className="h-3.5 w-3.5 text-[#9E7B3E] dark:text-[#C29B57]" />
+                          ) : (
+                            <Square className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        <span className="font-mono text-[10px] tabular-nums text-[#6B655D] dark:text-[#A39B8E]">
+                          #{idx + 1}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() => setActiveIndex(idx)}
@@ -748,13 +1000,15 @@ export function SlideshowStudio({
                       >
                         <div className="relative aspect-[4/3] overflow-hidden rounded-lg bg-[#E5DFD3] dark:bg-[#25221D]">
                           <img
-                            src={slide.url}
+                            src={slide.thumbnailUrl || slide.url}
                             alt={slide.name}
+                            loading="lazy"
+                            decoding="async"
                             className="h-full w-full object-cover"
                           />
                         </div>
                         <p className="mt-1.5 truncate text-[11px] font-medium text-[#181715] dark:text-[#F4F0E8]">
-                          {idx + 1}. {slide.name}
+                          {slide.name}
                         </p>
                         <p className="text-[10px] font-mono tabular-nums text-[#6B655D] dark:text-[#A39B8E]">
                           {slide.duration}s · {slide.transition}

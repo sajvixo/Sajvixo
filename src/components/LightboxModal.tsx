@@ -5,6 +5,7 @@ import {
   Download,
   FileText,
   ImagePlus,
+  Layers,
   Loader2,
   Maximize2,
   Minimize2,
@@ -17,11 +18,13 @@ import {
 import type { EnhancePreset, WorkspaceFile } from '../types/workspace';
 import { formatBytes, getMimeType } from '../utils/archiveSecurity';
 import { canEnhanceWorkspaceImage, ENHANCE_PRESETS } from '../utils/imageEnhance';
+import { DepthParallaxCanvas } from './DepthParallaxCanvas';
 
 interface LightboxModalProps {
   file: WorkspaceFile | null;
   files: WorkspaceFile[];
   enhancingBusy?: boolean;
+  initialDepthMode?: boolean;
   onSelectFile: (fileId: string) => void;
   onClose: () => void;
   onDownload: (file: WorkspaceFile) => void;
@@ -35,6 +38,7 @@ export function LightboxModal({
   file,
   files,
   enhancingBusy = false,
+  initialDepthMode = false,
   onSelectFile,
   onClose,
   onDownload,
@@ -45,6 +49,7 @@ export function LightboxModal({
 }: LightboxModalProps) {
   const [zoomed, setZoomed] = useState(false);
   const [compareActive, setCompareActive] = useState(false);
+  const [depthMode, setDepthMode] = useState(initialDepthMode);
   const [splitPercent, setSplitPercent] = useState(50);
 
   const currentIdx = useMemo(
@@ -70,6 +75,14 @@ export function LightboxModal({
     setCompareActive(false);
     setSplitPercent(50);
   }, [file?.id]);
+
+  useEffect(() => {
+    if (file) {
+      setDepthMode(initialDepthMode && file.category === 'image');
+    } else {
+      setDepthMode(false);
+    }
+  }, [Boolean(file), initialDepthMode]);
 
   useEffect(() => {
     if (!file) return;
@@ -134,14 +147,41 @@ export function LightboxModal({
 
         <div className="flex flex-wrap items-center gap-2">
           {file.category === 'image' && (
-            <button
-              type="button"
-              onClick={() => setZoomed((z) => !z)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-3 py-1.5 text-xs font-medium hover:bg-white/20"
-            >
-              {zoomed ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-              {zoomed ? 'Fit Screen' : '100%'}
-            </button>
+            <>
+              <button
+                type="button"
+                aria-pressed={depthMode}
+                onClick={() => {
+                  setDepthMode((d) => {
+                    const next = !d;
+                    if (next) {
+                      setZoomed(false);
+                      setCompareActive(false);
+                    }
+                    return next;
+                  });
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                  depthMode
+                    ? 'border-[#C29B57] bg-[#C29B57] text-[#141311]'
+                    : 'border-white/20 bg-white/10 text-[#FAF8F4] hover:bg-white/20'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                3D Depth
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDepthMode(false);
+                  setZoomed((z) => !z);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-3 py-1.5 text-xs font-medium hover:bg-white/20"
+              >
+                {zoomed ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                {zoomed ? 'Fit Screen' : '100%'}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -180,7 +220,9 @@ export function LightboxModal({
 
         {file.category === 'image' && file.blobUrl && (
           <div className="relative flex items-center justify-center max-h-full max-w-full">
-            {compareActive && originalPreviewUrl ? (
+            {depthMode ? (
+              <DepthParallaxCanvas src={file.blobUrl} alt={file.name} />
+            ) : compareActive && originalPreviewUrl ? (
               <div className="relative inline-block overflow-hidden rounded-xl border border-white/15 shadow-2xl select-none">
                 <img
                   src={file.blobUrl}

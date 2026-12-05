@@ -182,12 +182,13 @@ function handleExtract(req: ExtractRequest) {
       file.start();
     };
 
-    const CHUNK_SIZE = 512 * 1024;
+    const CHUNK_SIZE = 2 * 1024 * 1024;
     const totalLength = bytes.length;
     if (totalLength === 0) {
       throw new Error('The selected ZIP file is empty (0 bytes).');
     }
 
+    let lastProgressAt = 0;
     for (let offset = 0; offset < totalLength; offset += CHUNK_SIZE) {
       if (abortedReason) break;
       const end = Math.min(offset + CHUNK_SIZE, totalLength);
@@ -195,16 +196,20 @@ function handleExtract(req: ExtractRequest) {
       const isFinal = end >= totalLength;
       unzipper.push(slice, isFinal);
 
-      const percent = Math.min(95, Math.round((end / totalLength) * 90) + 5);
-      const progress: WorkerProgressEvent = {
-        type: 'progress',
-        id: req.id,
-        percent,
-        processedFiles: extracted.length,
-        totalFiles: Math.max(entryCount, extracted.length),
-        currentFile: extracted[extracted.length - 1]?.path || 'Inspecting archive...',
-      };
-      self.postMessage(progress);
+      const now = performance.now();
+      if (isFinal || now - lastProgressAt >= 120) {
+        lastProgressAt = now;
+        const percent = Math.min(95, Math.round((end / totalLength) * 90) + 5);
+        const progress: WorkerProgressEvent = {
+          type: 'progress',
+          id: req.id,
+          percent,
+          processedFiles: extracted.length,
+          totalFiles: Math.max(entryCount, extracted.length),
+          currentFile: extracted[extracted.length - 1]?.path || 'Inspecting archive...',
+        };
+        self.postMessage(progress);
+      }
     }
 
     if (abortedReason) {

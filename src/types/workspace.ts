@@ -38,6 +38,13 @@ export interface WorkspaceFile {
   lastModified: number;
   data: Uint8Array;
   blobUrl?: string;
+  thumbnailData?: Uint8Array;
+  thumbnailMimeType?: string;
+  thumbnailUrl?: string;
+  capturedAt?: number;
+  width?: number;
+  height?: number;
+  luminance?: number;
   originalData?: Uint8Array;
   originalSize?: number;
   enhancedPreset?: EnhancePreset;
@@ -76,12 +83,16 @@ export interface SlideItem {
   fileId: string;
   name: string;
   url: string;
+  thumbnailUrl?: string;
+  folderPath?: string;
   duration: number;
   transition: SlideTransition;
   caption?: string;
   width?: number;
   height?: number;
   luminance?: number;
+  capturedAt?: number;
+  lastModified?: number;
 }
 
 export interface AudioTrack {
@@ -94,7 +105,7 @@ export interface AudioTrack {
 }
 
 export interface WorkspacePreferences {
-  viewMode: 'grid' | 'list';
+  viewMode: 'grid' | 'list' | 'light-table';
   sortBy: 'name' | 'size' | 'type' | 'date';
   sortDir: 'asc' | 'desc';
   includeSubfolders: boolean;
@@ -105,7 +116,14 @@ export interface WorkspacePreferences {
 }
 
 export interface ExtractionProgress {
-  phase: 'reading' | 'validating' | 'extracting' | 'enhancing' | 'saving' | 'complete';
+  phase:
+    | 'reading'
+    | 'validating'
+    | 'extracting'
+    | 'thumbnails'
+    | 'enhancing'
+    | 'saving'
+    | 'complete';
   percent: number;
   processedFiles: number;
   totalFiles: number;
@@ -113,6 +131,10 @@ export interface ExtractionProgress {
   archiveIndex?: number;
   totalArchives?: number;
   archiveName?: string;
+  thumbnailsGenerated?: number;
+  totalThumbnails?: number;
+  bytesProcessed?: number;
+  totalBytes?: number;
 }
 
 export interface RecentArchiveRecord {

@@ -1,4 +1,4 @@
-import { DragEvent, KeyboardEvent, MouseEvent, useEffect, useMemo, useState } from 'react';
+import { DragEvent, KeyboardEvent, memo, MouseEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Archive,
@@ -18,11 +18,13 @@ import {
   FolderPlus,
   Grid,
   ImagePlus,
+  Layers,
   List,
   Loader2,
   MoreVertical,
   Music,
   PackageCheck,
+  Radio,
   RotateCcw,
   Search,
   Sparkles,
@@ -46,6 +48,7 @@ import {
 } from '../utils/archiveSecurity';
 import { canEnhanceWorkspaceImage } from '../utils/imageEnhance';
 import { LightboxModal } from './LightboxModal';
+import { LightTableView } from './LightTableView';
 import { MediaPreviewer } from './MediaPreviewer';
 
 interface WorkspaceViewProps {
@@ -60,6 +63,7 @@ interface WorkspaceViewProps {
   statusMessage: string | null;
   onDismissError: () => void;
   onDismissStatus: () => void;
+  onCancelExtraction?: () => void;
   onUpdatePrefs: (patch: Partial<WorkspacePreferences>) => void;
   onUploadZipFiles: (files: File[]) => void;
   onUploadTrigger: () => void;
@@ -78,6 +82,7 @@ interface WorkspaceViewProps {
   onUseAudioInSlideshow: (file: WorkspaceFile) => void;
   linkedVaultUsername: string | null;
   onOpenCloudVault: (tab?: 'save' | 'unlock') => void;
+  onOpenBeam?: () => void;
 }
 
 const CATEGORY_TABS: Array<{ id: MediaCategory | 'all'; label: string }> = [
@@ -89,7 +94,9 @@ const CATEGORY_TABS: Array<{ id: MediaCategory | 'all'; label: string }> = [
   { id: 'text', label: 'Text' },
 ];
 
-export function WorkspaceView({
+const RENDER_PAGE_SIZE = 60;
+
+export const WorkspaceView = memo(function WorkspaceView({
   files,
   explicitFolders,
   prefs,
@@ -101,6 +108,7 @@ export function WorkspaceView({
   statusMessage,
   onDismissError,
   onDismissStatus,
+  onCancelExtraction,
   onUpdatePrefs,
   onUploadZipFiles,
   onUploadTrigger,
@@ -119,6 +127,7 @@ export function WorkspaceView({
   onUseAudioInSlideshow,
   linkedVaultUsername,
   onOpenCloudVault,
+  onOpenBeam,
 }: WorkspaceViewProps) {
   const [currentFolder, setCurrentFolder] = useState('');
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set(['']));
@@ -127,7 +136,9 @@ export function WorkspaceView({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [lightboxDepthMode, setLightboxDepthMode] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [renderLimit, setRenderLimit] = useState(RENDER_PAGE_SIZE);
 
   // Inline modals/popovers
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -170,6 +181,17 @@ export function WorkspaceView({
       }),
     [files, currentFolder, prefs.includeSubfolders, prefs.sortBy, prefs.sortDir, searchQuery, categoryFilter]
   );
+
+  // Reset incremental render window when folder, query, filter, or sort changes
+  useEffect(() => {
+    setRenderLimit(RENDER_PAGE_SIZE);
+  }, [currentFolder, searchQuery, categoryFilter, prefs.sortBy, prefs.sortDir, prefs.includeSubfolders]);
+
+  const renderedFiles = useMemo(
+    () => (visibleFiles.length > renderLimit ? visibleFiles.slice(0, renderLimit) : visibleFiles),
+    [visibleFiles, renderLimit]
+  );
+  const remainingCount = Math.max(0, visibleFiles.length - renderedFiles.length);
 
   const activeFile = useMemo(
     () => files.find((f) => f.id === activeFileId) ?? null,
@@ -463,6 +485,17 @@ export function WorkspaceView({
             {linkedVaultUsername ? `Cloud: @${linkedVaultUsername}` : 'Cloud Vault'}
           </button>
 
+          {onOpenBeam && (
+            <button
+              type="button"
+              onClick={onOpenBeam}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#E5DFD3] dark:border-[#34302A] bg-white dark:bg-[#1E1C19] text-xs font-medium text-[#181715] dark:text-[#F4F0E8] hover:border-[#9E7B3E] dark:hover:border-[#C29B57] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Radio className="h-3.5 w-3.5 text-[#8C6B32] dark:text-[#C29B57]" aria-hidden="true" />
+              Beam (QR)
+            </button>
+          )}
+
           {files.length > 0 && (
             <>
               <button
@@ -489,7 +522,7 @@ export function WorkspaceView({
         </div>
       </div>
 
-      {/* Extraction & Auto-Enhance Batch Progress */}
+      {/* Extraction, Thumbnail Generation & Auto-Enhance Batch Progress */}
       {progress && progress.phase !== 'complete' && (
         <div
           role="status"
@@ -497,16 +530,40 @@ export function WorkspaceView({
           className="rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-4"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-[#181715] dark:text-[#F4F0E8] truncate">
+            <span className="font-medium text-[#181715] dark:text-[#F4F0E8] truncate min-w-0">
               {progress.totalArchives && progress.totalArchives > 1
                 ? `Archive ${progress.archiveIndex}/${progress.totalArchives} (${progress.archiveName}) · `
                 : ''}
-              {progress.phase === 'enhancing' ? 'Auto-enhancing photo: ' : 'Extracting: '}
+              {progress.phase === 'reading'
+                ? 'Reading archive: '
+                : progress.phase === 'validating'
+                ? 'Validating archive: '
+                : progress.phase === 'thumbnails'
+                ? 'Generating thumbnails: '
+                : progress.phase === 'enhancing'
+                ? 'Auto-enhancing photo: '
+                : progress.phase === 'saving'
+                ? 'Saving offline: '
+                : 'Extracting: '}
               {progress.currentFile}
             </span>
-            <span className="font-mono tabular-nums text-[#8C6B32] dark:text-[#C29B57]">
-              {progress.percent}% ({progress.processedFiles}/{progress.totalFiles || progress.processedFiles})
-            </span>
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="font-mono tabular-nums text-[#8C6B32] dark:text-[#C29B57]">
+                {progress.percent}%
+                {progress.totalFiles > 0
+                  ? ` (${progress.processedFiles}/${progress.totalFiles})`
+                  : ''}
+              </span>
+              {onCancelExtraction && (
+                <button
+                  type="button"
+                  onClick={onCancelExtraction}
+                  className="rounded-md border border-[#D8D0C2] dark:border-[#3A352E] px-2 py-0.5 text-[11px] font-medium text-[#6B655D] dark:text-[#A39B8E] hover:text-red-700 dark:hover:text-red-400 hover:border-red-300 dark:hover:border-red-800/60"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
           </div>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#EFE9DD] dark:bg-[#2A2620]">
             <div
@@ -665,8 +722,8 @@ export function WorkspaceView({
             </div>
           </div>
 
-          {/* Center: Explorer + Filter Bar */}
-          <div className="md:col-span-5 space-y-3.5">
+          {/* Center: Explorer + Filter Bar (expands full width in Light Table mode) */}
+          <div className={`${prefs.viewMode === 'light-table' ? 'md:col-span-9' : 'md:col-span-5'} space-y-3.5`}>
             {/* Search, Sort, View Controls */}
             <div className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5 space-y-3">
               {/* Breadcrumbs */}
@@ -765,6 +822,7 @@ export function WorkspaceView({
                     type="button"
                     onClick={() => onUpdatePrefs({ viewMode: 'list' })}
                     aria-label="List view"
+                    title="List view"
                     className={`rounded p-1 ${
                       prefs.viewMode === 'list'
                         ? 'bg-white dark:bg-[#2A2620] text-[#181715] dark:text-[#F4F0E8] shadow-xs'
@@ -772,6 +830,19 @@ export function WorkspaceView({
                     }`}
                   >
                     <List className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdatePrefs({ viewMode: 'light-table' })}
+                    aria-label="Light Table view"
+                    title="Photographer's Light Table & Camera Flythrough"
+                    className={`rounded p-1 ${
+                      prefs.viewMode === 'light-table'
+                        ? 'bg-white dark:bg-[#2A2620] text-[#8C6B32] dark:text-[#C29B57] shadow-xs'
+                        : 'text-[#6B655D] dark:text-[#A39B8E]'
+                    }`}
+                  >
+                    <Layers className="h-3.5 w-3.5" />
                   </button>
                 </div>
               </div>
@@ -879,10 +950,28 @@ export function WorkspaceView({
               )}
             </div>
 
-            {/* Bounded Scroll File Grid or List — keeps Sticky Preview beside the explorer */}
+            {/* Spatial Light Table OR Bounded Scroll File Grid/List */}
+            {prefs.viewMode === 'light-table' ? (
+              <LightTableView
+                files={visibleFiles}
+                onOpenLightbox={(f, openIn3D = false) => {
+                  setActiveFileId(f.id);
+                  setLightboxDepthMode(openIn3D);
+                  setLightboxOpen(true);
+                }}
+                onSendToSlideshow={onSendImagesToSlideshow}
+              />
+            ) : (
             <div
               tabIndex={0}
               onKeyDown={handleGridKeyDown}
+              onScroll={(e) => {
+                if (remainingCount === 0) return;
+                const el = e.currentTarget;
+                if (el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
+                  setRenderLimit((prev) => Math.min(visibleFiles.length, prev + RENDER_PAGE_SIZE));
+                }
+              }}
               aria-label="Extracted files list"
               className="rounded-2xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white dark:bg-[#1B1916] p-3.5 md:max-h-[calc(100vh-290px)] overflow-y-auto focus:outline-none"
             >
@@ -897,14 +986,14 @@ export function WorkspaceView({
                 </div>
               ) : prefs.viewMode === 'grid' ? (
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                  {visibleFiles.map((file) => {
+                  {renderedFiles.map((file) => {
                     const isSelected = selectedIds.has(file.id);
                     const isActive = activeFileId === file.id;
                     return (
                       <div
                         key={file.id}
                         onContextMenu={(e) => openContextMenu(e, file)}
-                        className={`group relative rounded-xl border p-2 transition-colors ${
+                        className={`group relative rounded-xl border p-2 transition-colors [content-visibility:auto] [contain-intrinsic-size:180px_190px] ${
                           isActive
                             ? 'border-[#9E7B3E] dark:border-[#C29B57] bg-[#F7F3EB] dark:bg-[#25211B]'
                             : 'border-[#E5DFD3] dark:border-[#2C2924] bg-[#FAF8F4]/70 dark:bg-[#161412] hover:border-[#C8BEA9] dark:hover:border-[#423D35]'
@@ -944,10 +1033,12 @@ export function WorkspaceView({
                           className="w-full text-left"
                         >
                           <div className="relative aspect-[4/3] w-full overflow-hidden rounded-lg bg-[#EFE9DD] dark:bg-[#221F1A] flex items-center justify-center">
-                            {file.category === 'image' && file.blobUrl ? (
+                            {file.category === 'image' && (file.thumbnailUrl || file.blobUrl) ? (
                               <img
-                                src={file.blobUrl}
+                                src={file.thumbnailUrl || file.blobUrl}
                                 alt={file.name}
+                                loading="lazy"
+                                decoding="async"
                                 className="h-full w-full object-cover"
                               />
                             ) : (
@@ -977,7 +1068,7 @@ export function WorkspaceView({
                 </div>
               ) : (
                 <ul className="divide-y divide-[#E5DFD3] dark:divide-[#2C2924]">
-                  {visibleFiles.map((file) => {
+                  {renderedFiles.map((file) => {
                     const isSelected = selectedIds.has(file.id);
                     const isActive = activeFileId === file.id;
                     return (
@@ -1014,10 +1105,12 @@ export function WorkspaceView({
                             className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
                           >
                             <div className="h-9 w-9 shrink-0 overflow-hidden rounded-md bg-[#EFE9DD] dark:bg-[#221F1A] flex items-center justify-center">
-                              {file.category === 'image' && file.blobUrl ? (
+                              {file.category === 'image' && (file.thumbnailUrl || file.blobUrl) ? (
                                 <img
-                                  src={file.blobUrl}
+                                  src={file.thumbnailUrl || file.blobUrl}
                                   alt={file.name}
+                                  loading="lazy"
+                                  decoding="async"
                                   className="h-full w-full object-cover"
                                 />
                               ) : (
@@ -1061,23 +1154,42 @@ export function WorkspaceView({
                   })}
                 </ul>
               )}
+              {remainingCount > 0 && (
+                <div className="mt-3 pt-3 border-t border-[#E5DFD3] dark:border-[#2C2924] flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRenderLimit((prev) => Math.min(visibleFiles.length, prev + RENDER_PAGE_SIZE))
+                    }
+                    className="rounded-lg border border-[#D8D0C2] dark:border-[#34302A] bg-[#FAF8F4] dark:bg-[#141311] px-3.5 py-1.5 text-xs font-medium text-[#181715] dark:text-[#F4F0E8] hover:border-[#9E7B3E] dark:hover:border-[#C29B57]"
+                  >
+                    Show more ({remainingCount} remaining)
+                  </button>
+                </div>
+              )}
             </div>
+            )}
           </div>
 
-          {/* Right: Sticky Side-by-Side Media Previewer */}
-          <div className="md:col-span-4 md:sticky md:top-[76px] self-start">
-            <MediaPreviewer
-              file={activeFile}
-              enhancingBusy={enhancingBusy}
-              onClose={() => setActiveFileId(null)}
-              onOpenLightbox={() => setLightboxOpen(true)}
-              onDownload={onDownloadSingle}
-              onEnhanceImage={(f, preset) => onEnhanceImages([f], preset)}
-              onRevertImage={(f) => onRevertImages([f])}
-              onAddToSlideshow={(f) => onSendImagesToSlideshow([f])}
-              onUseAsAudio={onUseAudioInSlideshow}
-            />
-          </div>
+          {/* Right: Sticky Side-by-Side Media Previewer (hidden during full-width Light Table) */}
+          {prefs.viewMode !== 'light-table' && (
+            <div className="md:col-span-4 md:sticky md:top-[76px] self-start">
+              <MediaPreviewer
+                file={activeFile}
+                enhancingBusy={enhancingBusy}
+                onClose={() => setActiveFileId(null)}
+                onOpenLightbox={() => {
+                  setLightboxDepthMode(false);
+                  setLightboxOpen(true);
+                }}
+                onDownload={onDownloadSingle}
+                onEnhanceImage={(f, preset) => onEnhanceImages([f], preset)}
+                onRevertImage={(f) => onRevertImages([f])}
+                onAddToSlideshow={(f) => onSendImagesToSlideshow([f])}
+                onUseAsAudio={onUseAudioInSlideshow}
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -1108,8 +1220,12 @@ export function WorkspaceView({
         file={lightboxOpen ? activeFile : null}
         files={visibleFiles}
         enhancingBusy={enhancingBusy}
+        initialDepthMode={lightboxDepthMode}
         onSelectFile={(id) => setActiveFileId(id)}
-        onClose={() => setLightboxOpen(false)}
+        onClose={() => {
+          setLightboxOpen(false);
+          setLightboxDepthMode(false);
+        }}
         onDownload={onDownloadSingle}
         onEnhanceImage={(f, preset) => onEnhanceImages([f], preset)}
         onRevertImage={(f) => onRevertImages([f])}
@@ -1333,4 +1449,4 @@ export function WorkspaceView({
       )}
     </div>
   );
-}
+});
