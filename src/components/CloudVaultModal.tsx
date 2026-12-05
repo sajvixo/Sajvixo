@@ -1001,7 +1001,7 @@ export function CloudVaultModal({
               {!confirmClearOpen ? (
                 <button
                   type="button"
-                  disabled={busy || !authUser}
+                  disabled={busy}
                   onClick={() => setConfirmClearOpen(true)}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 dark:text-red-400 hover:underline disabled:opacity-40"
                 >
@@ -1012,7 +1012,7 @@ export function CloudVaultModal({
                 <div className="flex items-center gap-2 text-xs">
                   <button
                     type="button"
-                    disabled={busy || !authUser}
+                    disabled={busy}
                     onClick={handleClearConfirm}
                     className="rounded-lg bg-red-700 px-2.5 py-1.5 font-medium text-white hover:bg-red-800"
                   >
@@ -1030,7 +1030,7 @@ export function CloudVaultModal({
 
               <button
                 type="submit"
-                disabled={busy || !authUser || !hasWorkspaceContent || overHardLimit}
+                disabled={busy || !hasWorkspaceContent || overHardLimit}
                 className="inline-flex items-center gap-2 rounded-xl bg-[#181715] dark:bg-[#C29B57] px-5 py-2.5 text-xs font-medium text-[#FAF8F4] dark:text-[#141311] hover:opacity-90 transition-opacity disabled:opacity-45 whitespace-nowrap shrink-0 ml-auto"
               >
                 {busy ? (
@@ -1116,7 +1116,7 @@ export function CloudVaultModal({
             <div className="pt-2 flex justify-end">
               <button
                 type="submit"
-                disabled={busy || !authUser}
+                disabled={busy}
                 className="inline-flex items-center gap-2 rounded-xl bg-[#181715] dark:bg-[#C29B57] px-5 py-2.5 text-xs font-medium text-[#FAF8F4] dark:text-[#141311] hover:opacity-90 transition-opacity disabled:opacity-45 whitespace-nowrap shrink-0"
               >
                 {busy ? (
