@@ -236,11 +236,11 @@ export function validateVaultCredentials(
         'Use lowercase letters, numbers, dots, underscores, or hyphens (start and end with letter/number).',
     };
   }
-  if (secretKey.length < 8) {
+  if (secretKey.length < 12) {
     return {
       valid: false,
       normalizedUsername,
-      reason: 'Encryption key must be at least 8 characters long.',
+      reason: 'Encryption key must be at least 12 characters long (or click Generate Strong Key).',
     };
   }
   if (secretKey.length > 256) {
@@ -254,16 +254,23 @@ export function validateVaultCredentials(
 }
 
 export function generateStrongVaultKey(): string {
-  const raw = randomBytes(16);
-  const groups: string[] = [];
-  for (let g = 0; g < 4; g++) {
-    let chunk = '';
-    for (let c = 0; c < 4; c++) {
-      const idx = raw[g * 4 + c] % KEY_ALPHABET.length;
-      chunk += KEY_ALPHABET[idx];
+  const alphabetLen = KEY_ALPHABET.length;
+  const maxUnbiased = Math.floor(256 / alphabetLen) * alphabetLen;
+  const chars: string[] = [];
+  while (chars.length < 16) {
+    const batch = randomBytes(32);
+    for (let i = 0; i < batch.length && chars.length < 16; i++) {
+      if (batch[i] < maxUnbiased) {
+        chars.push(KEY_ALPHABET[batch[i] % alphabetLen]);
+      }
     }
-    groups.push(chunk);
   }
+  const groups = [
+    chars.slice(0, 4).join(''),
+    chars.slice(4, 8).join(''),
+    chars.slice(8, 12).join(''),
+    chars.slice(12, 16).join(''),
+  ];
   return `SVX-${groups.join('-')}`;
 }
 
@@ -273,17 +280,44 @@ export async function sha256Hex(input: string): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
-export async function deriveVaultId(rawUsername: string): Promise<string> {
+export async function deriveVaultId(rawUsername: string, ownerUid?: string): Promise<string> {
   const normalized = normalizeVaultUsername(rawUsername);
+  if (ownerUid) {
+    return sha256Hex(`sajvixo:vault:id:v2:${ownerUid}:${normalized}`);
+  }
   return sha256Hex(`sajvixo:vault:id:v1:${normalized}`);
 }
 
+/**
+ * Derives a one-time write-ownership proof using PBKDF2-SHA-256 (250,000 iterations)
+ * so stored writeProofHash digests never allow fast offline SHA-256 passphrase guessing.
+ */
 export async function deriveWriteProof(
   vaultId: string,
   writeNonce: string,
   secretKey: string
 ): Promise<string> {
-  return sha256Hex(`sajvixo:write:v1:${vaultId}:${writeNonce}:${secretKey}`);
+  const subtle = getCrypto().subtle;
+  const encoder = new TextEncoder();
+  const salt = encoder.encode(`sajvixo:write:v2:${vaultId}:${writeNonce}`);
+  const keyMaterial = await subtle.importKey(
+    'raw',
+    toArrayBuffer(encoder.encode(secretKey)),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: toArrayBuffer(salt),
+      iterations: PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256
+  );
+  return bytesToHex(new Uint8Array(bits));
 }
 
 export async function deriveVaultAesKey(

@@ -29,6 +29,7 @@ import { mergeFolderLists, scopeArchiveToFolder } from './utils/archiveMerge';
 import {
   computeUpdatedPath,
   detectMediaCategory,
+  createSafePreviewBlob,
   getFileExtension,
   getMimeType,
   sanitizeArchivePath,
@@ -713,9 +714,7 @@ export default function App() {
     for (const file of revertable) {
       const orig = file.originalData!;
       const origMime = getMimeType(file.name);
-      const copy = new Uint8Array(orig.byteLength);
-      copy.set(orig);
-      const blobUrl = URL.createObjectURL(new Blob([copy], { type: origMime }));
+      const blobUrl = URL.createObjectURL(createSafePreviewBlob(orig, file.name, origMime));
       const freshThumb = await generateImageThumbnail(orig, origMime);
       if (file.blobUrl) URL.revokeObjectURL(file.blobUrl);
       if (freshThumb && file.thumbnailUrl) URL.revokeObjectURL(file.thumbnailUrl);
@@ -948,7 +947,7 @@ export default function App() {
         if (!raw.type.startsWith('image/')) continue;
         const buf = new Uint8Array(await raw.arrayBuffer());
         const mimeType = raw.type || getMimeType(raw.name);
-        const blobUrl = URL.createObjectURL(new Blob([buf], { type: mimeType }));
+        const blobUrl = URL.createObjectURL(createSafePreviewBlob(buf, raw.name, mimeType));
         const capturedAt =
           mimeType === 'image/jpeg'
             ? extractExifCaptureTimestamp(buf, mimeType) ?? undefined
@@ -1169,7 +1168,7 @@ export default function App() {
         const ext = getFileExtension(name);
         const mimeType = getMimeType(name) || item.mimeType;
         const category = detectMediaCategory(name);
-        const blobUrl = URL.createObjectURL(new Blob([copy], { type: mimeType }));
+        const blobUrl = URL.createObjectURL(createSafePreviewBlob(copy, name, mimeType));
         const now = Date.now();
         let thumbnailData: Uint8Array | undefined;
         let thumbnailMimeType: string | undefined;
@@ -1617,6 +1616,11 @@ export default function App() {
         onSaveVault={handleSaveCloudVault}
         onUnlockVault={handleUnlockCloudVault}
         onClearVault={handleClearCloudVault}
+        onOpenBeam={() => {
+          setCloudModalOpen(false);
+          setBeamInitialRoom(null);
+          setBeamModalOpen(true);
+        }}
       />
 
       <BeamTransferModal

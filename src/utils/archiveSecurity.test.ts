@@ -6,7 +6,10 @@ import {
   detectMediaCategory,
   filterAndSortFiles,
   formatBytes,
+  getSafeDownloadMimeType,
+  getSafePreviewMimeType,
   sanitizeArchivePath,
+  sanitizeSvgMarkup,
   validateArchiveLimits,
 } from './archiveSecurity';
 import type { WorkspaceFile } from '../types/workspace';
@@ -104,4 +107,36 @@ test('buildFolderTree and filterAndSortFiles handle nested directories accuratel
   const renamed = computeUpdatedPath('atelier/photos', 'sunset?.jpg');
   assert.equal(renamed.name, 'sunset_.jpg');
   assert.equal(renamed.path, 'atelier/photos/sunset_.jpg');
+});
+
+test('sanitizeSvgMarkup strips executable scripts, frames, handlers, and active URIs', () => {
+  const dirty =
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)">' +
+    '<script>alert(2)</script>' +
+    '<foreignObject><body>bad</body></foreignObject>' +
+    '<iframe src="https://example.com"></iframe>' +
+    '<a xlink:href="javascript:alert(3)"><circle cx="10" cy="10" r="5" onclick="alert(4)"/></a>' +
+    '</svg>';
+  const cleaned = sanitizeSvgMarkup(dirty);
+  assert.ok(!/<script/i.test(cleaned));
+  assert.ok(!/<foreignObject/i.test(cleaned));
+  assert.ok(!/<iframe/i.test(cleaned));
+  assert.ok(!/onload=/i.test(cleaned));
+  assert.ok(!/onclick=/i.test(cleaned));
+  assert.ok(!/javascript:/i.test(cleaned));
+  assert.ok(/<circle cx="10" cy="10" r="5"\/>/.test(cleaned));
+});
+
+test('safe preview and download MIME types neutralize active web markup', () => {
+  assert.equal(getSafePreviewMimeType('index.html'), 'text/plain;charset=utf-8');
+  assert.equal(getSafePreviewMimeType('bundle.js'), 'text/plain;charset=utf-8');
+  assert.equal(getSafePreviewMimeType('feed.xml'), 'text/plain;charset=utf-8');
+  assert.equal(getSafePreviewMimeType('photo.jpg'), 'image/jpeg');
+  assert.equal(getSafePreviewMimeType('vector.svg'), 'image/svg+xml');
+  assert.equal(getSafePreviewMimeType('unknown.bin', 'text/html'), 'text/plain;charset=utf-8');
+
+  assert.equal(getSafeDownloadMimeType('vector.svg'), 'application/octet-stream');
+  assert.equal(getSafeDownloadMimeType('page.html'), 'application/octet-stream');
+  assert.equal(getSafeDownloadMimeType('script.js'), 'application/octet-stream');
+  assert.equal(getSafeDownloadMimeType('photo.jpg'), 'image/jpeg');
 });

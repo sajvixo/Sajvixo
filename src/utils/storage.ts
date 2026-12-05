@@ -9,6 +9,7 @@ import type {
   WorkspaceFile,
   WorkspacePreferences,
 } from '../types/workspace';
+import { createSafePreviewBlob } from './archiveSecurity';
 
 const DB_NAME = 'sajvixo-workspace-db';
 const DB_VERSION = 2;
@@ -241,7 +242,7 @@ export async function loadWorkspaceFiles(): Promise<WorkspaceFile[]> {
 
     return records.map((rec) => {
       const data = new Uint8Array(rec.buffer);
-      const blob = new Blob([data], { type: rec.mimeType });
+      const blob = createSafePreviewBlob(data, rec.name, rec.mimeType);
       const blobUrl = URL.createObjectURL(blob);
       const thumbnailData = rec.thumbnailBuffer
         ? new Uint8Array(rec.thumbnailBuffer)

@@ -3,6 +3,7 @@ import {
   type ArchiveExtractionResult,
 } from '../services/archiveWorkerService';
 import type { ExtractionProgress } from '../types/workspace';
+import { getSafeDownloadMimeType } from './archiveSecurity';
 
 export type ExtractionResult = ArchiveExtractionResult;
 
@@ -37,7 +38,9 @@ export async function buildZipArchive(
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
+  const safeMime = getSafeDownloadMimeType(filename, blob.type);
+  const safeBlob = safeMime !== blob.type ? new Blob([blob], { type: safeMime }) : blob;
+  const url = URL.createObjectURL(safeBlob);
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = filename;

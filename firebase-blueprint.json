@@ -2,15 +2,22 @@
   "entities": {
     "VaultHeader": {
       "title": "VaultHeader",
-      "description": "Zero-knowledge encrypted workspace vault metadata header keyed by SHA-256 hashed username.",
+      "description": "Owner-scoped zero-knowledge encrypted workspace vault metadata header keyed by SHA-256(ownerUid, username).",
       "type": "object",
       "properties": {
         "vaultId": {
           "type": "string",
-          "description": "64-character lowercase hex SHA-256 hash of normalized vault username.",
+          "description": "64-character lowercase hex SHA-256 hash scoped to ownerUid and normalized vault username.",
           "minLength": 64,
           "maxLength": 64,
           "pattern": "^[a-f0-9]{64}$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Authenticated Firebase Auth UID that owns this vault (immutable).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-:.]+$"
         },
         "version": {
           "type": "integer",
@@ -30,7 +37,7 @@
         },
         "writeProofHash": {
           "type": "string",
-          "description": "64-character lowercase hex SHA-256 digest of the active writeProof.",
+          "description": "64-character lowercase hex SHA-256 digest of the PBKDF2-SHA-256 (250k iterations) derived active writeProof.",
           "minLength": 64,
           "maxLength": 64,
           "pattern": "^[a-f0-9]{64}$"
@@ -140,6 +147,7 @@
       },
       "required": [
         "vaultId",
+        "ownerUid",
         "version",
         "status",
         "writeNonce",
@@ -166,7 +174,7 @@
     },
     "VaultChunk": {
       "title": "VaultChunk",
-      "description": "Immutable bounded ciphertext slice belonging to a specific VaultHeader revision.",
+      "description": "Bounded ciphertext slice belonging to a specific VaultHeader revision; immutable once created, owner-deletable once superseded or cleared.",
       "type": "object",
       "properties": {
         "vaultId": {
@@ -220,11 +228,11 @@
   "firestore": {
     "/vaults/{vaultId}": {
       "schema": { "$ref": "#/entities/VaultHeader" },
-      "description": "Encrypted zero-knowledge vault headers addressed by SHA-256(username)."
+      "description": "Authenticated owner-scoped encrypted zero-knowledge vault headers."
     },
     "/vaults/{vaultId}/chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/VaultChunk" },
-      "description": "Immutable encrypted payload chunks scoped to a vault revision."
+      "description": "Encrypted payload chunks scoped to a vault revision (immutable; owner can delete non-active chunks)."
     }
   }
 }

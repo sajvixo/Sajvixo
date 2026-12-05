@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AlertCircle,
   Check,
@@ -8,24 +9,31 @@ import {
   CloudDownload,
   CloudUpload,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   Folder,
   KeyRound,
   Loader2,
   Lock,
+  LogIn,
+  LogOut,
+  Radio,
   ShieldCheck,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
+import { auth, signInWithGoogleForVault, signOutFirebaseUser } from '../firebase';
 import type { SlideItem, WorkspaceFile } from '../types/workspace';
 import { formatBytes } from '../utils/archiveSecurity';
 import {
   type CloudStorageMode,
   type CloudVaultProgress,
   COMPACT_HEAVY_FILE_BYTES,
+  FIRESTORE_UPGRADE_URL,
   getRootFolderForFile,
+  SPARK_DAILY_WRITE_LIMIT_BYTES,
 } from '../utils/cloudVault';
 import {
   generateStrongVaultKey,
@@ -60,6 +68,7 @@ interface CloudVaultModalProps {
     mergeIntoExisting: boolean;
   }) => Promise<void>;
   onClearVault: (params: { username: string; secretKey: string }) => Promise<void>;
+  onOpenBeam?: () => void;
 }
 
 const OPTIMIZABLE_MIN_BYTES = 220 * 1024;
@@ -78,6 +87,7 @@ export function CloudVaultModal({
   onSaveVault,
   onUnlockVault,
   onClearVault,
+  onOpenBeam,
 }: CloudVaultModalProps) {
   const [tab, setTab] = useState<CloudVaultTab>(initialTab);
   const [username, setUsername] = useState(linkedUsername ?? '');
@@ -94,6 +104,40 @@ export function CloudVaultModal({
   const [localSuccess, setLocalSuccess] = useState<string | null>(null);
   const [lastActionWasSave, setLastActionWasSave] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(() => auth.currentUser);
+  const [authBusy, setAuthBusy] = useState(false);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+    });
+    return () => unsub();
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setAuthBusy(true);
+    setLocalError(null);
+    try {
+      await signInWithGoogleForVault();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Sign-in failed.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setLocalError(`Google sign-in failed: ${msg}`);
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    setAuthBusy(true);
+    setLocalError(null);
+    try {
+      await signOutFirebaseUser();
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   // Root folder groups (e.g. merged ZIP folders) for optional selective sync
   const rootFolderGroups = useMemo(() => {
@@ -451,6 +495,50 @@ export function CloudVaultModal({
           </button>
         </div>
 
+        {/* Account Ownership Gate (Firebase Auth) */}
+        <div
+          data-testid="cloud-vault-auth-bar"
+          className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E5DFD3] dark:border-[#2C2924] bg-white/80 dark:bg-[#1E1C19] px-3 py-2 text-xs"
+        >
+          {authUser ? (
+            <>
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#8C6B32] dark:text-[#C29B57]" />
+                <span className="truncate text-[#181715] dark:text-[#F4F0E8]">
+                  Signed in as <strong>{authUser.email || 'Google Account'}</strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={busy || authBusy}
+                onClick={() => void handleGoogleSignOut()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#D8D0C2] dark:border-[#34302A] px-2 py-1 text-[11px] font-medium text-[#6B655D] dark:text-[#A39B8E] hover:text-[#181715] dark:hover:text-[#F4F0E8] disabled:opacity-45"
+              >
+                <LogOut className="h-3 w-3" />
+                Sign out
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#8C6B32] dark:text-[#C29B57]" />
+                <span className="text-[11px] leading-snug text-[#4F4A43] dark:text-[#D5CEC2]">
+                  Sign in with Google to lock your Cloud Vault privately to your account (offline files &amp; P2P Beam need no login).
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={() => void handleGoogleSignIn()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] px-2.5 py-1.5 text-[11px] font-medium text-[#FAF8F4] dark:text-[#141311] hover:opacity-90 disabled:opacity-45 shrink-0"
+              >
+                {authBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <LogIn className="h-3 w-3" />}
+                Sign in with Google
+              </button>
+            </>
+          )}
+        </div>
+
         {/* Tab Selector */}
         <div
           role="tablist"
@@ -504,10 +592,35 @@ export function CloudVaultModal({
         {localError && (
           <div
             role="alert"
-            className="mt-4 flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300 break-words"
+            className="mt-4 rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300 break-words space-y-2"
           >
-            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-            <span>{localError}</span>
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{localError}</span>
+            </div>
+            {/quota|did not respond|write limit|timed out/i.test(localError) && (
+              <div className="flex flex-wrap items-center gap-2 pl-6">
+                {onOpenBeam && (
+                  <button
+                    type="button"
+                    onClick={onOpenBeam}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#181715] dark:bg-[#C29B57] px-2.5 py-1 text-[11px] font-medium text-[#FAF8F4] dark:text-[#141311] hover:opacity-90"
+                  >
+                    <Radio className="h-3 w-3" />
+                    Transfer Free via P2P Beam (QR)
+                  </button>
+                )}
+                <a
+                  href={FIRESTORE_UPGRADE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-300 dark:border-red-800 bg-white/80 dark:bg-[#1B1916] px-2.5 py-1 text-[11px] font-medium text-red-800 dark:text-red-200 hover:bg-white"
+                >
+                  Upgrade Firebase Quota
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            )}
           </div>
         )}
 
@@ -600,9 +713,26 @@ export function CloudVaultModal({
                   style={{ width: `${Math.max(hasWorkspaceContent ? 2 : 0, fillPercent)}%` }}
                 />
               </div>
+              {!overHardLimit && !nearSparkFreeTier && displayedEstimate > SPARK_DAILY_WRITE_LIMIT_BYTES && (
+                <p className="text-[11px] leading-snug text-amber-800 dark:text-amber-300">
+                  Exceeds Firebase’s ~39 MB/day free-tier write budget (40k × 1 KiB units). Pick <strong>Web Photos</strong>, select fewer folders, or use{' '}
+                  {onOpenBeam ? (
+                    <button
+                      type="button"
+                      onClick={onOpenBeam}
+                      className="underline font-medium hover:opacity-80"
+                    >
+                      P2P Beam (QR)
+                    </button>
+                  ) : (
+                    <strong>P2P Beam (QR)</strong>
+                  )}{' '}
+                  for unlimited direct phone ↔ laptop transfers.
+                </p>
+              )}
               {nearSparkFreeTier && (
                 <p className="text-[11px] leading-snug text-amber-800 dark:text-amber-300">
-                  Large vault ({formatBytes(displayedEstimate)}). Firebase’s free tier includes 1 GB total database storage — use <strong>Web Photos</strong> or <strong>Compact</strong> mode for faster sync and headroom for future saves.
+                  Large vault ({formatBytes(displayedEstimate)}). Firebase’s free tier includes 1 GB total storage and ~39 MB/day of writes — use <strong>Web Photos</strong> mode, select fewer folders, or transfer directly with <strong>P2P Beam (QR)</strong>.
                 </p>
               )}
               {overHardLimit && (
@@ -839,7 +969,7 @@ export function CloudVaultModal({
                   value={secretKey}
                   onChange={(e) => setSecretKey(e.target.value)}
                   disabled={busy}
-                  placeholder="Min 8 characters or click Generate Strong Key"
+                  placeholder="Min 12 characters or click Generate Strong Key"
                   autoComplete="new-password"
                   className="w-full rounded-xl border border-[#D8D0C2] dark:border-[#34302A] bg-white dark:bg-[#141311] pl-3.5 pr-10 py-2.5 text-sm font-mono text-[#181715] dark:text-[#F4F0E8] focus:border-[#9E7B3E] dark:focus:border-[#C29B57] focus:outline-none"
                 />
@@ -865,7 +995,7 @@ export function CloudVaultModal({
               {!confirmClearOpen ? (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || !authUser}
                   onClick={() => setConfirmClearOpen(true)}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 dark:text-red-400 hover:underline disabled:opacity-40"
                 >
@@ -876,7 +1006,7 @@ export function CloudVaultModal({
                 <div className="flex items-center gap-2 text-xs">
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !authUser}
                     onClick={handleClearConfirm}
                     className="rounded-lg bg-red-700 px-2.5 py-1.5 font-medium text-white hover:bg-red-800"
                   >
@@ -894,7 +1024,7 @@ export function CloudVaultModal({
 
               <button
                 type="submit"
-                disabled={busy || !hasWorkspaceContent || overHardLimit}
+                disabled={busy || !authUser || !hasWorkspaceContent || overHardLimit}
                 className="inline-flex items-center gap-2 rounded-xl bg-[#181715] dark:bg-[#C29B57] px-5 py-2.5 text-xs font-medium text-[#FAF8F4] dark:text-[#141311] hover:opacity-90 transition-opacity disabled:opacity-45 whitespace-nowrap shrink-0 ml-auto"
               >
                 {busy ? (
@@ -980,7 +1110,7 @@ export function CloudVaultModal({
             <div className="pt-2 flex justify-end">
               <button
                 type="submit"
-                disabled={busy}
+                disabled={busy || !authUser}
                 className="inline-flex items-center gap-2 rounded-xl bg-[#181715] dark:bg-[#C29B57] px-5 py-2.5 text-xs font-medium text-[#FAF8F4] dark:text-[#141311] hover:opacity-90 transition-opacity disabled:opacity-45 whitespace-nowrap shrink-0"
               >
                 {busy ? (

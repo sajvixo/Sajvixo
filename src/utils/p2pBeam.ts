@@ -492,15 +492,22 @@ export class BeamSession {
             : 'received-file.bin';
         const safeName = safePath.split('/').pop() || 'received-file.bin';
         const size = Number(msg.size || 0);
-        if (!Number.isFinite(size) || size < 0 || size > HARD_ARCHIVE_LIMIT_BYTES) {
-          this.callbacks.onError(`Rejected oversized incoming file: ${safeName}`);
+        if (!Number.isInteger(size) || size < 0 || size > HARD_ARCHIVE_LIMIT_BYTES) {
+          this.callbacks.onError(`Rejected oversized or invalid incoming file: ${safeName}`);
+          return;
+        }
+        const sha256 = typeof msg.sha256 === 'string' ? msg.sha256.trim().toLowerCase() : '';
+        if (!/^[a-f0-9]{64}$/.test(sha256)) {
+          this.callbacks.onError(
+            `Rejected incoming file "${safeName}" because sender omitted a valid SHA-256 checksum.`
+          );
           return;
         }
         this.incoming = {
           name: safeName,
           mimeType: String(msg.mimeType || 'application/octet-stream'),
           size,
-          sha256: String(msg.sha256 || ''),
+          sha256,
           fileIndex: Number(msg.fileIndex || 0),
           totalFiles: Number(msg.totalFiles || 1),
           chunks: [],
@@ -545,15 +552,21 @@ export class BeamSession {
           offset += c.byteLength;
         }
 
+        const sizeMatches = merged.byteLength === state.size;
         const actualHash = await computeSha256Hex(merged);
-        const verified = !state.sha256 || actualHash === state.sha256;
+        const verified =
+          sizeMatches && /^[a-f0-9]{64}$/.test(state.sha256) && actualHash === state.sha256;
 
         if (this.dc?.readyState === 'open') {
           this.dc.send(JSON.stringify({ type: 'file-ack', name: state.name, verified }));
         }
 
         if (!verified) {
-          this.callbacks.onError(`Checksum mismatch on ${state.name}. Please re-send.`);
+          this.callbacks.onError(
+            sizeMatches
+              ? `Checksum mismatch on ${state.name}. Please re-send.`
+              : `Transfer size mismatch on ${state.name}. Please re-send.`
+          );
           return;
         }
 
@@ -583,9 +596,14 @@ export class BeamSession {
     if (data instanceof ArrayBuffer && this.incoming) {
       const chunk = new Uint8Array(data);
       const state = this.incoming;
-      if (state.receivedBytes + chunk.byteLength > HARD_ARCHIVE_LIMIT_BYTES) {
+      if (
+        state.receivedBytes + chunk.byteLength > state.size ||
+        state.receivedBytes + chunk.byteLength > HARD_ARCHIVE_LIMIT_BYTES
+      ) {
         this.incoming = null;
-        this.callbacks.onError('Incoming transfer exceeded safety memory ceiling.');
+        this.callbacks.onError(
+          `Incoming transfer for "${state.name}" exceeded its declared size limit.`
+        );
         return;
       }
       state.chunks.push(chunk);

@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import type { EnhancePreset, WorkspaceFile } from '../types/workspace';
-import { formatBytes, getMimeType } from '../utils/archiveSecurity';
+import { createSafePreviewBlob, formatBytes } from '../utils/archiveSecurity';
 import { canEnhanceWorkspaceImage, ENHANCE_PRESETS } from '../utils/imageEnhance';
 
 interface MediaPreviewerProps {
@@ -66,10 +66,8 @@ export function MediaPreviewer({
   // Ephemeral Blob URL for original image pixels when enhanced so user can compare Before/After
   const originalPreviewUrl = useMemo(() => {
     if (!file?.originalData) return null;
-    const copy = new Uint8Array(file.originalData.byteLength);
-    copy.set(file.originalData);
-    return URL.createObjectURL(new Blob([copy], { type: getMimeType(file.name) }));
-  }, [file?.id, file?.originalData, file?.name]);
+    return URL.createObjectURL(createSafePreviewBlob(file.originalData, file.name, file.mimeType));
+  }, [file?.id, file?.originalData, file?.name, file?.mimeType]);
 
   useEffect(() => {
     return () => {
@@ -296,6 +294,8 @@ export function MediaPreviewer({
             key={file.id}
             src={file.blobUrl}
             title={`PDF preview of ${file.name}`}
+            sandbox="allow-scripts allow-downloads"
+            referrerPolicy="no-referrer"
             className="h-[320px] w-full rounded-lg border border-[#E5DFD3] dark:border-[#2C2924] bg-white"
           />
         )}

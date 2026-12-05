@@ -8,6 +8,24 @@ service cloud.firestore {
     }
 
     // Hardened Global Primitives
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.uid is string
+        && request.auth.uid.size() >= 1
+        && request.auth.uid.size() <= 128;
+    }
+
+    function isOwner(ownerUid) {
+      return isSignedIn() && ownerUid is string && ownerUid == request.auth.uid;
+    }
+
+    function isValidOwnerUid(uid) {
+      return uid is string
+        && uid.size() >= 1
+        && uid.size() <= 128
+        && uid.matches('^[a-zA-Z0-9_\\-:.]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -21,12 +39,24 @@ service cloud.firestore {
     }
 
     function isValidChunkId(chunkId) {
-      return chunkId is string && chunkId.size() >= 10 && chunkId.size() <= 69 && chunkId.matches('^[a-zA-Z0-9_\\-]{8,64}_[0-9]{1,4}$');
+      return chunkId is string
+        && chunkId.size() >= 10
+        && chunkId.size() <= 69
+        && chunkId.matches('^[a-zA-Z0-9_\\-]{8,64}_[0-9]{1,4}$');
+    }
+
+    function parentVaultExists(vaultId) {
+      return exists(/databases/$(database)/documents/vaults/$(vaultId));
+    }
+
+    function parentVaultData(vaultId) {
+      return get(/databases/$(database)/documents/vaults/$(vaultId)).data;
     }
 
     function isValidVaultHeader(data, vaultId) {
       return data.keys().hasAll([
           'vaultId',
+          'ownerUid',
           'version',
           'status',
           'writeNonce',
@@ -52,6 +82,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'vaultId',
+          'ownerUid',
           'version',
           'status',
           'writeNonce',
@@ -76,6 +107,7 @@ service cloud.firestore {
           'updatedAt'
         ])
         && data.vaultId is string && data.vaultId.size() == 64 && data.vaultId == vaultId
+        && isValidOwnerUid(data.ownerUid) && data.ownerUid == request.auth.uid
         && data.version is int && data.version == 1
         && data.status is string && data.status in ['pending', 'active', 'cleared']
         && data.writeNonce is string && data.writeNonce.size() == 32 && data.writeNonce.matches('^[a-f0-9]{32}$')
@@ -282,15 +314,22 @@ service cloud.firestore {
 
     match /vaults/{vaultId} {
       allow list: if false;
-      allow get: if isValidHexId(vaultId);
-      allow create: if isValidHexId(vaultId)
+      // Allow checking existence of an uncreated uid-scoped vault while blocking reads of other users' vaults
+      allow get: if isSignedIn()
+        && isValidHexId(vaultId)
+        && (resource == null || isOwner(existing().ownerUid));
+      allow create: if isSignedIn()
+        && isValidHexId(vaultId)
         && isValidVaultHeader(incoming(), vaultId)
         && isInitialPendingCreate(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isValidHexId(vaultId)
+      allow update: if isSignedIn()
+        && isValidHexId(vaultId)
+        && isOwner(existing().ownerUid)
         && isValidVaultHeader(incoming(), vaultId)
         && incoming().vaultId == existing().vaultId
+        && incoming().ownerUid == existing().ownerUid
         && incoming().version == existing().version
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
@@ -300,16 +339,27 @@ service cloud.firestore {
 
       match /chunks/{chunkId} {
         allow list: if false;
-        allow get: if isValidHexId(vaultId)
+        allow get: if isSignedIn()
+          && isValidHexId(vaultId)
           && isValidChunkId(chunkId)
-          && exists(/databases/$(database)/documents/vaults/$(vaultId));
-        allow create: if isValidHexId(vaultId)
+          && parentVaultExists(vaultId)
+          && isOwner(parentVaultData(vaultId).ownerUid);
+        allow create: if isSignedIn()
+          && isValidHexId(vaultId)
           && isValidChunkId(chunkId)
           && isValidVaultChunk(incoming(), vaultId)
           && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/vaults/$(vaultId))
-          && isChunkAuthorizedByVault(incoming(), chunkId, get(/databases/$(database)/documents/vaults/$(vaultId)).data);
-        allow update, delete: if false;
+          && parentVaultExists(vaultId)
+          && isOwner(parentVaultData(vaultId).ownerUid)
+          && isChunkAuthorizedByVault(incoming(), chunkId, parentVaultData(vaultId));
+        allow update: if false;
+        // Owners may reclaim superseded or cleared chunks while protecting the active committed revision
+        allow delete: if isSignedIn()
+          && isValidHexId(vaultId)
+          && isValidChunkId(chunkId)
+          && parentVaultExists(vaultId)
+          && isOwner(parentVaultData(vaultId).ownerUid)
+          && (resource == null || existing().revision != parentVaultData(vaultId).activeRevision);
       }
     }
   }

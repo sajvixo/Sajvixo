@@ -257,6 +257,71 @@ export function getMimeType(filename: string): string {
   return MIME_MAP[ext] || 'application/octet-stream';
 }
 
+const ACTIVE_MARKUP_EXTS = new Set(['html', 'htm', 'xhtml', 'xml', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'css']);
+
+/**
+ * Strips executable markup (<script>, <foreignObject>, embedded frames, inline on* handlers,
+ * and javascript:/data:text/html URIs) from untrusted SVG files before building same-origin blob URLs.
+ */
+export function sanitizeSvgMarkup(rawSvg: string): string {
+  return rawSvg
+    .replace(/<script\b[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<script\b[^>]*\/?\s*>/gi, '')
+    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject\s*>/gi, '')
+    .replace(/<iframe\b[\s\S]*?<\/iframe\s*>/gi, '')
+    .replace(/<(?:iframe|object|embed|applet)\b[^>]*\/?\s*>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(
+      /\s+(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript:|vbscript:|data:text\/html)[^"]*"|'\s*(?:javascript:|vbscript:|data:text\/html)[^']*')/gi,
+      ''
+    );
+}
+
+/**
+ * Returns a non-executable MIME type for same-origin preview blob URLs so untrusted
+ * HTML/XML/JS files cannot run scripts if opened directly in a new tab.
+ */
+export function getSafePreviewMimeType(filename: string, fallbackMime?: string): string {
+  const ext = getFileExtension(filename);
+  if (ACTIVE_MARKUP_EXTS.has(ext)) {
+    return 'text/plain;charset=utf-8';
+  }
+  const detected = getMimeType(filename);
+  if (detected !== 'application/octet-stream') return detected;
+  const fb = (fallbackMime || '').toLowerCase();
+  if (fb.includes('html') || fb.includes('javascript') || fb.includes('xml')) {
+    return 'text/plain;charset=utf-8';
+  }
+  return fallbackMime || 'application/octet-stream';
+}
+
+/** Forces active web files (SVG/HTML/JS/XML) to download as opaque binary blobs. */
+export function getSafeDownloadMimeType(filename: string, fallbackMime?: string): string {
+  const ext = getFileExtension(filename);
+  if (ext === 'svg' || ACTIVE_MARKUP_EXTS.has(ext)) {
+    return 'application/octet-stream';
+  }
+  return getSafePreviewMimeType(filename, fallbackMime);
+}
+
+/** Creates a hardened Blob for same-origin preview URLs, sanitizing untrusted SVG bytes. */
+export function createSafePreviewBlob(
+  bytes: Uint8Array,
+  filename: string,
+  fallbackMime?: string
+): Blob {
+  const ext = getFileExtension(filename);
+  const safeMime = getSafePreviewMimeType(filename, fallbackMime);
+  if (ext === 'svg' || safeMime === 'image/svg+xml') {
+    const rawText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    const cleaned = sanitizeSvgMarkup(rawText);
+    return new Blob([cleaned], { type: 'image/svg+xml;charset=utf-8' });
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Blob([copy.buffer], { type: safeMime });
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB'];

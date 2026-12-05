@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { EnhancePreset, WorkspaceFile } from '../types/workspace';
-import { formatBytes, getMimeType } from '../utils/archiveSecurity';
+import { createSafePreviewBlob, formatBytes } from '../utils/archiveSecurity';
 import { canEnhanceWorkspaceImage, ENHANCE_PRESETS } from '../utils/imageEnhance';
 import { DepthParallaxCanvas } from './DepthParallaxCanvas';
 
@@ -59,10 +59,8 @@ export function LightboxModal({
 
   const originalPreviewUrl = useMemo(() => {
     if (!file?.originalData) return null;
-    const copy = new Uint8Array(file.originalData.byteLength);
-    copy.set(file.originalData);
-    return URL.createObjectURL(new Blob([copy], { type: getMimeType(file.name) }));
-  }, [file?.id, file?.originalData, file?.name]);
+    return URL.createObjectURL(createSafePreviewBlob(file.originalData, file.name, file.mimeType));
+  }, [file?.id, file?.originalData, file?.name, file?.mimeType]);
 
   useEffect(() => {
     return () => {
@@ -308,6 +306,8 @@ export function LightboxModal({
             key={file.id}
             src={file.blobUrl}
             title={`PDF Lightbox ${file.name}`}
+            sandbox="allow-scripts allow-downloads"
+            referrerPolicy="no-referrer"
             className="h-[74vh] w-[min(90vw,980px)] rounded-xl bg-white"
           />
         )}

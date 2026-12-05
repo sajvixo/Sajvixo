@@ -18,6 +18,7 @@ import {
   normalizeVaultUsername,
   randomBytes,
   reassembleChunksToCiphertext,
+  sha256Hex,
   splitCiphertextIntoChunks,
   validateVaultCredentials,
   VaultV2StreamAssembler,
@@ -25,15 +26,17 @@ import {
   type VaultWorkspaceSnapshot,
 } from './cryptoVault';
 
-test('validateVaultCredentials enforces safe usernames and key length', () => {
+test('validateVaultCredentials enforces safe usernames and 12-char minimum key length', () => {
   assert.equal(normalizeVaultUsername('  Rohan.Studio  '), 'rohan.studio');
-  assert.equal(validateVaultCredentials('ab', '12345678').valid, false);
-  assert.equal(validateVaultCredentials('-bad-', '12345678').valid, false);
+  assert.equal(validateVaultCredentials('ab', '123456789012').valid, false);
+  assert.equal(validateVaultCredentials('-bad-', '123456789012').valid, false);
   assert.equal(validateVaultCredentials('rohan-studio', 'short').valid, false);
+  assert.equal(validateVaultCredentials('rohan-studio', '11charsonly').valid, false);
+  assert.equal(validateVaultCredentials('rohan-studio', '12charsvalid').valid, true);
   assert.equal(validateVaultCredentials('rohan-studio', 'SVX-9F3K-82MP-7QWZ').valid, true);
 });
 
-test('deriveVaultId and deriveWriteProof are deterministic and domain-separated', async () => {
+test('deriveVaultId isolates owners and deriveWriteProof uses PBKDF2 rather than single SHA-256', async () => {
   const idA = await deriveVaultId('Rohan-Atelier');
   const idB = await deriveVaultId('rohan-atelier');
   const idOther = await deriveVaultId('rohan-atelier-2');
@@ -41,10 +44,24 @@ test('deriveVaultId and deriveWriteProof are deterministic and domain-separated'
   assert.equal(idA, idB);
   assert.notEqual(idA, idOther);
 
-  const proof1 = await deriveWriteProof(idA, 'a'.repeat(32), 'secret-key-123');
-  const proof2 = await deriveWriteProof(idA, 'b'.repeat(32), 'secret-key-123');
+  const idOwner1 = await deriveVaultId('rohan-atelier', 'uid_alice_123');
+  const idOwner2 = await deriveVaultId('rohan-atelier', 'uid_bob_456');
+  assert.equal(idOwner1.length, 64);
+  assert.notEqual(idOwner1, idOwner2);
+  assert.notEqual(idOwner1, idA);
+
+  const nonceA = 'a'.repeat(32);
+  const nonceB = 'b'.repeat(32);
+  const proof1 = await deriveWriteProof(idOwner1, nonceA, 'secret-key-123');
+  const proof1Repeat = await deriveWriteProof(idOwner1, nonceA, 'secret-key-123');
+  const proof2 = await deriveWriteProof(idOwner1, nonceB, 'secret-key-123');
   assert.equal(proof1.length, 64);
+  assert.equal(proof1, proof1Repeat);
   assert.notEqual(proof1, proof2);
+
+  // Must not equal fast legacy single-round SHA-256
+  const legacyFastHash = await sha256Hex(`sajvixo:write:v1:${idOwner1}:${nonceA}:secret-key-123`);
+  assert.notEqual(proof1, legacyFastHash);
 });
 
 test('generateStrongVaultKey returns formatted SVX key with high entropy', () => {

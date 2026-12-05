@@ -5,6 +5,7 @@ import type {
   WorkspaceFile,
 } from '../types/workspace';
 import {
+  createSafePreviewBlob,
   detectMediaCategory,
   getFileExtension,
   getMimeType,
@@ -180,7 +181,7 @@ export class ArchiveWorkerService {
         const { folderPath, name } = splitPath(entry.path);
         const data = new Uint8Array(entry.data);
         const mimeType = getMimeType(name);
-        const blobUrl = URL.createObjectURL(new Blob([entry.data], { type: mimeType }));
+        const blobUrl = URL.createObjectURL(createSafePreviewBlob(data, name, mimeType));
 
         let thumbnailData: Uint8Array | undefined;
         let thumbnailUrl: string | undefined;

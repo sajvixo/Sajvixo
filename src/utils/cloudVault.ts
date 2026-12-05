@@ -8,7 +8,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import type {
   AspectRatio,
   AudioTrack,
@@ -16,7 +16,7 @@ import type {
   SlideshowTemplateId,
   WorkspaceFile,
 } from '../types/workspace';
-import { formatBytes, getMimeType } from './archiveSecurity';
+import { createSafePreviewBlob, formatBytes, getMimeType } from './archiveSecurity';
 import {
   base64ToUint8,
   createVaultV2StreamPlan,
@@ -110,6 +110,7 @@ export interface LoadCloudVaultResult {
 
 interface FirestoreVaultHeaderDoc {
   vaultId: string;
+  ownerUid: string;
   version: number;
   status: 'pending' | 'active' | 'cleared';
   writeNonce: string;
@@ -137,18 +138,21 @@ function isPermissionDeniedError(err: unknown): boolean {
   return msg.includes('permission_denied') || msg.includes('missing or insufficient permissions');
 }
 
+export const FIRESTORE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+// Firestore Enterprise Spark free tier includes 40,000 write units/day (1 KiB per unit ≈ 39 MB/day)
+export const SPARK_DAILY_WRITE_LIMIT_BYTES = 39 * 1024 * 1024;
+
 function formatQuotaErrorIfApplicable(err: unknown): Error | null {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
   if (lower.includes('free daily write units per project')) {
     return new Error(
-      'Cloud database daily free-tier write limit reached. Wait for tomorrow’s daily quota reset, or use Compact / Web Photos mode with fewer folders next time.'
+      'Firebase free-tier daily write quota reached (40k write units ≈ 39 MB/day; resets at midnight Pacific). Use P2P Beam (QR) for unlimited direct transfer, or upgrade your database.'
     );
   }
   if (lower.includes('free daily read units per project')) {
-    const upgradeUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
     return new Error(
-      `Firestore daily free-tier read quota reached. Quota resets tomorrow, or you can upgrade your database here: ${upgradeUrl}`
+      `Firestore daily free-tier read quota reached. Quota resets at midnight Pacific, or you can upgrade your database here: ${FIRESTORE_UPGRADE_URL}`
     );
   }
   if (
@@ -157,7 +161,7 @@ function formatQuotaErrorIfApplicable(err: unknown): Error | null {
     lower.includes('quota exceeded')
   ) {
     return new Error(
-      'Cloud database quota exceeded (Firebase free tier includes 1 GB total storage and daily read/write limits that reset tomorrow). Try Web Photos mode or select fewer folders.'
+      'Cloud database quota exceeded (free tier includes ~39 MB/day of writes and resets at midnight Pacific). Use P2P Beam (QR), Web Photos mode, or upgrade your database.'
     );
   }
   if (lower.includes('did not respond within')) {
@@ -167,7 +171,7 @@ function formatQuotaErrorIfApplicable(err: unknown): Error | null {
 }
 
 const WRITE_STALL_MESSAGE =
-  'Cloud database did not respond within 20s. Either your connection is offline or the Firebase free-tier daily write quota has been reached (resets tomorrow).';
+  'Cloud database did not respond within 20s. Your connection may be offline, or the Firebase free-tier daily write quota (~39 MB/day) has been reached (resets at midnight Pacific).';
 const READ_STALL_MESSAGE =
   'Cloud database did not respond within 20s. Check your internet connection or try again shortly.';
 
@@ -189,6 +193,41 @@ function filterFilesByFolders(
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new Error('Cloud Vault operation was cancelled. Your previous saved vault is untouched.');
+  }
+}
+
+function requireSignedInUid(): string {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    throw new Error('Sign in with Google above to protect and access your private Cloud Vault.');
+  }
+  return uid;
+}
+
+const DELETE_CHUNKS_PER_BATCH = 100;
+
+/** Best-effort reclamation of superseded or cleared encrypted chunk documents to save storage quota. */
+async function deleteRevisionChunks(
+  vaultId: string,
+  revision: string,
+  chunkCount: number
+): Promise<void> {
+  if (!revision || chunkCount <= 0) return;
+  for (let start = 0; start < chunkCount; start += DELETE_CHUNKS_PER_BATCH) {
+    const end = Math.min(chunkCount, start + DELETE_CHUNKS_PER_BATCH);
+    const batch = writeBatch(db);
+    for (let idx = start; idx < end; idx++) {
+      batch.delete(doc(db, 'vaults', vaultId, 'chunks', `${revision}_${idx}`));
+    }
+    try {
+      await raceWithAbortAndTimeout(batch.commit(), {
+        timeoutMs: HEADER_OP_TIMEOUT_MS,
+        timeoutMessage: 'Chunk cleanup timed out.',
+      });
+    } catch {
+      // Non-fatal: active revision pointer is already committed safely
+      break;
+    }
   }
 }
 
@@ -479,7 +518,8 @@ export async function saveWorkspaceToCloudVault(params: {
 
   throwIfAborted(params.signal);
 
-  const vaultId = await deriveVaultId(check.normalizedUsername);
+  const ownerUid = requireSignedInUid();
+  const vaultId = await deriveVaultId(check.normalizedUsername, ownerUid);
   const vaultPath = `vaults/${vaultId}`;
   const vaultRef = doc(db, 'vaults', vaultId);
 
@@ -519,6 +559,7 @@ export async function saveWorkspaceToCloudVault(params: {
       await raceWithAbortAndTimeout(
         setDoc(vaultRef, {
           vaultId,
+          ownerUid,
           version: 1,
           status: 'pending',
           writeNonce: stageWriteNonce,
@@ -799,6 +840,15 @@ export async function saveWorkspaceToCloudVault(params: {
     handleFirestoreError(err, OperationType.UPDATE, vaultPath);
   }
 
+  // Reclaim storage from replaced revision chunks (best-effort after atomic commit)
+  if (
+    existingHeader?.activeRevision &&
+    existingHeader.activeRevision !== pendingRevision &&
+    existingHeader.chunkCount > 0
+  ) {
+    void deleteRevisionChunks(vaultId, existingHeader.activeRevision, existingHeader.chunkCount);
+  }
+
   params.onProgress?.({
     phase: 'finalizing',
     percent: 100,
@@ -843,7 +893,8 @@ export async function loadWorkspaceFromCloudVault(params: {
 
   throwIfAborted(params.signal);
 
-  const vaultId = await deriveVaultId(check.normalizedUsername);
+  const ownerUid = requireSignedInUid();
+  const vaultId = await deriveVaultId(check.normalizedUsername, ownerUid);
   const vaultPath = `vaults/${vaultId}`;
   const vaultRef = doc(db, 'vaults', vaultId);
 
@@ -1118,12 +1169,9 @@ export async function loadWorkspaceFromCloudVault(params: {
   const fileUrlMap = new Map<string, string>();
   const restoredFiles: WorkspaceFile[] = restoredSnapshot.files.map((entry) => {
     const mimeType = entry.meta.mimeType || getMimeType(entry.meta.name);
-    // Avoid copying full byte buffers again for large workspaces when Uint8Array owns its full ArrayBuffer
-    const blobSource =
-      entry.data.byteOffset === 0 && entry.data.byteLength === entry.data.buffer.byteLength
-        ? (entry.data.buffer as ArrayBuffer)
-        : entry.data.slice().buffer;
-    const blobUrl = URL.createObjectURL(new Blob([blobSource], { type: mimeType }));
+    const blobUrl = URL.createObjectURL(
+      createSafePreviewBlob(entry.data, entry.meta.name, mimeType)
+    );
     fileUrlMap.set(entry.meta.id, blobUrl);
 
     return {
@@ -1211,7 +1259,8 @@ export async function clearCloudVaultContents(params: {
     throw new Error(check.reason || 'Invalid vault credentials.');
   }
 
-  const vaultId = await deriveVaultId(check.normalizedUsername);
+  const ownerUid = requireSignedInUid();
+  const vaultId = await deriveVaultId(check.normalizedUsername, ownerUid);
   const vaultPath = `vaults/${vaultId}`;
   const vaultRef = doc(db, 'vaults', vaultId);
 
@@ -1277,5 +1326,13 @@ export async function clearCloudVaultContents(params: {
     const quotaErr = formatQuotaErrorIfApplicable(err);
     if (quotaErr) throw quotaErr;
     handleFirestoreError(err, OperationType.UPDATE, vaultPath);
+  }
+
+  // Delete previously active and staged chunks so cleared vaults free up Firestore storage
+  if (existingHeader.activeRevision && existingHeader.chunkCount > 0) {
+    await deleteRevisionChunks(vaultId, existingHeader.activeRevision, existingHeader.chunkCount);
+  }
+  if (existingHeader.pendingRevision && existingHeader.pendingChunkCount > 0) {
+    await deleteRevisionChunks(vaultId, existingHeader.pendingRevision, existingHeader.pendingChunkCount);
   }
 }

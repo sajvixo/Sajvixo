@@ -1,11 +1,29 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export async function signInWithGoogleForVault(): Promise<User> {
+  const credential = await signInWithPopup(auth, googleProvider);
+  return credential.user;
+}
+
+export async function signOutFirebaseUser(): Promise<void> {
+  await signOut(auth);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -63,8 +81,17 @@ export function handleFirestoreError(
   path: string | null
 ): never {
   const errInfo = buildFirestoreErrorInfo(error, operationType, path);
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.error('Firestore operation failed:', {
+    operationType: errInfo.operationType,
+    path: errInfo.path,
+    authenticated: Boolean(errInfo.authInfo.userId),
+    error: errInfo.error,
+  });
+  const lower = errInfo.error.toLowerCase();
+  if (lower.includes('permission-denied') || lower.includes('permission_denied') || lower.includes('missing or insufficient permissions')) {
+    throw new Error('Permission denied. Sign in with the account that owns this Cloud Vault and verify your encryption key.');
+  }
+  throw new Error(errInfo.error || 'Cloud database operation failed.');
 }
 
 async function testConnection(): Promise<void> {

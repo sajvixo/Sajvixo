@@ -122,6 +122,26 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      fs: {
+        deny: [
+          '.env',
+          '.env.*',
+          '.git',
+          '.aistudio',
+          'server.ts',
+          'firestore.rules',
+          'firestore.rules.test.ts',
+          'DRAFT_firestore.rules',
+          'firebase-blueprint.json',
+          'security_spec.md',
+          'package.json',
+          'bun.lock',
+          'eslint.config.js',
+          'tsconfig.json',
+          'vite.config.ts',
+          'metadata.json',
+        ],
+      },
     },
   };
 });
