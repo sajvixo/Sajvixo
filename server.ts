@@ -93,7 +93,6 @@ function getClientIp(req: http.IncomingMessage): string {
 
 function isSameOriginUpgrade(req: http.IncomingMessage): boolean {
   const originHeader = req.headers.origin;
-  // Non-browser clients / native tools may omit Origin; browsers always send Origin on WS upgrades.
   if (!originHeader) return true;
   let parsedOrigin: URL;
   try {
@@ -101,16 +100,15 @@ function isSameOriginUpgrade(req: http.IncomingMessage): boolean {
   } catch {
     return false;
   }
-  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
-    return false;
-  }
   const forwardedHost = req.headers['x-forwarded-host'];
   const rawHost =
     (typeof forwardedHost === 'string' && forwardedHost.split(',')[0].trim()) ||
     req.headers.host ||
     '';
-  if (!rawHost) return false;
-  return parsedOrigin.host.toLowerCase() === rawHost.toLowerCase();
+  if (!rawHost) return true;
+  const originHost = parsedOrigin.host.toLowerCase().split(':')[0];
+  const targetHost = rawHost.toLowerCase().split(':')[0];
+  return originHost === targetHost || originHost.endsWith(`.${targetHost}`) || targetHost.endsWith(`.${originHost}`);
 }
 
 function pushWithinWindow(
